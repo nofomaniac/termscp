@@ -15,6 +15,9 @@ Authentication-form fields:
 You can authenticate either with a username and password or with an SSH key.
 See [SSH key storage](../configuration/ssh-keys.md) for how to manage keys.
 
+The server host key is verified against your `known_hosts` files before
+authenticating; see [SSH host key verification](../configuration/host-keys.md).
+
 Address syntax:
 
 ```txt
@@ -30,6 +33,16 @@ Authentication-form fields:
 - Username
 - Password
 - Secure (FTPS): enable TLS to use FTPS instead of plain FTP
+- Accept invalid TLS certificates (FTPS only, default `No`)
+
+With FTPS, the server certificate and host name are verified, and the
+connection fails if the certificate is invalid (for example self-signed,
+expired or issued for another host name). Enable **Accept invalid TLS
+certificates** only for a server you trust that cannot present a valid
+certificate: this option disables the protection against man-in-the-middle
+attacks, so an attacker on the network could read your password and the
+transferred files. The option is saved in bookmarks as `accept_invalid_certs`;
+bookmarks saved by older versions do not have it and validate certificates.
 
 Address syntax:
 

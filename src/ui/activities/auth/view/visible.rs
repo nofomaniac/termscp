@@ -556,3 +556,61 @@ impl AuthActivity {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn should_show_ftps_option_in_generic_view() {
+        let remote = |field| Id::Remote(field);
+        // not FTPS: unchanged layout
+        assert_eq!(
+            AuthActivity::generic_params_view(
+                FormTab::Remote,
+                Some(&remote(AuthFormId::RemoteDirectory)),
+                false
+            ),
+            [
+                remote(AuthFormId::Port),
+                remote(AuthFormId::Username),
+                remote(AuthFormId::Password),
+                remote(AuthFormId::RemoteDirectory),
+            ]
+        );
+        // FTPS: the option follows the password
+        assert_eq!(
+            AuthActivity::generic_params_view(
+                FormTab::Remote,
+                Some(&remote(AuthFormId::FtpsAcceptInvalidCerts)),
+                true
+            ),
+            [
+                remote(AuthFormId::Port),
+                remote(AuthFormId::Username),
+                remote(AuthFormId::Password),
+                remote(AuthFormId::FtpsAcceptInvalidCerts),
+            ]
+        );
+        assert_eq!(
+            AuthActivity::generic_params_view(
+                FormTab::HostBridge,
+                Some(&Id::HostBridge(AuthFormId::LocalDirectory)),
+                true
+            ),
+            [
+                Id::HostBridge(AuthFormId::Password),
+                Id::HostBridge(AuthFormId::FtpsAcceptInvalidCerts),
+                Id::HostBridge(AuthFormId::RemoteDirectory),
+                Id::HostBridge(AuthFormId::LocalDirectory),
+            ]
+        );
+        assert_eq!(
+            AuthActivity::generic_params_view(FormTab::Remote, None, true)[0],
+            remote(AuthFormId::Address)
+        );
+    }
+}
