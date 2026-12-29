@@ -468,6 +468,27 @@ mod test {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
 
     #[test]
+    fn should_always_set_host_key_verifier_on_ssh_opts() {
+        // SCP and SFTP clients are both built from `build_ssh_opts`
+        let config_client = get_config_client();
+        for params in [
+            GenericProtocolParams::default()
+                .address("127.0.0.1")
+                .port(22),
+            GenericProtocolParams::default()
+                .address("example.com")
+                .port(2222)
+                .username(Some("omar"))
+                .password(Some("qwerty123")),
+        ] {
+            let opts =
+                RemoteFsBuilder::build_ssh_opts(params, &config_client, &HostKeyPrompt::default());
+            let debug = format!("{opts:?}");
+            assert!(debug.contains("host_key_verifier: true"), "{debug}");
+        }
+    }
+
+    #[test]
     fn should_use_all_agent_identities_without_configured_key() {
         assert_eq!(
             RemoteFsBuilder::ssh_agent_identity(None),
