@@ -82,8 +82,10 @@ in the address itself. You can provide the password in three ways:
   methods below, termscp prompts for the password, like classic tools such as
   `scp` and `ssh`.
 - `-P, --password` option: pass the password directly on the command line. This
-  method is discouraged because it is insecure: the password may be kept in
-  your shell history.
+  method is discouraged because it is insecure: while termscp runs, the
+  password is visible to other local users in the process list (e.g. `ps`), and
+  it may be kept in your shell history. The same applies to passwords embedded
+  in the address (`user:password@host`).
 - Via `sshpass`: provide the password through `sshpass`, for example:
 
   ```sh

@@ -51,7 +51,9 @@ pub struct Args {
     #[argh(switch, short = 'D')]
     pub debug: bool,
     /// provide password from CLI; if you need to provide multiple passwords, use multiple -P flags.
-    /// In case just respect the order of the addresses
+    /// In case just respect the order of the addresses.
+    /// WARNING: insecure, the password is visible to other local users in the process list
+    /// (e.g. `ps`) and may be saved in your shell history; prefer the interactive prompt or bookmarks
     #[argh(option, short = 'P')]
     pub password: Vec<String>,
     /// disable logging

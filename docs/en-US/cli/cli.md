@@ -26,16 +26,26 @@ last positional argument.
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `-b <bookmark-name>` | Resolve the positional address argument as a bookmark name. Repeat the flag to open multiple bookmarks.                           |
 | `-D`                 | Enable the `TRACE` log level (debug/verbose logging).                                                                             |
-| `-P <password>`      | Provide the password from the CLI. Repeat the flag for multiple remotes; the order must match the address arguments. Discouraged. |
+| `-P <password>`      | Provide the password from the CLI. Repeat the flag for multiple remotes; the order must match the address arguments. Insecure, see below. |
 | `-q`                 | Disable logging.                                                                                                                  |
 | `-T <ticks>`         | Set the UI tick interval in milliseconds. Default is `10`.                                                                        |
 | `--wno-keyring`      | Disable system keyring support.                                                                                                   |
 | `-v`                 | Print version info.                                                                                                               |
 | `--help`             | Print the help page.                                                                                                              |
 
-The `-P` option is discouraged because the password may be kept in the shell
-history. See the bookmarks and password-security chapters for safer ways to
-provide credentials.
+> **Warning:** the `-P` option is insecure and discouraged. A password passed on
+> the command line is visible to other users of the same machine in the process
+> list (for example with `ps` or `/proc/<pid>/cmdline`) for as long as termscp
+> runs, and it may be saved in your shell history. The same applies to
+> credentials embedded in an address argument, such as
+> `https://user:password@host` for WebDAV.
+>
+> Prefer one of these alternatives:
+>
+> - omit the password and let termscp prompt for it;
+> - use a bookmark with a saved password (see the bookmarks and
+>   password-security chapters);
+> - for SFTP/SCP, use an SSH key instead of a password.
 
 ## Subcommands
 
