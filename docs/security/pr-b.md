@@ -23,7 +23,10 @@ Fixes findings **F3**, **F4**, **F8** and the log file part of **F6** from the s
   (the mode given to `open(2)` is not applied to files which already exist).
 - `create_private_dir(path)`: `mkdir` with mode `0700`, `chmod 0700` if it already existed.
 - `tighten_permissions(path, mode)`: removes every permission bit not in `mode` (never widens,
-  never follows symlinks, ignores missing files).
+  never follows symlinks, ignores missing files). Between the symlink check and the `chmod` there is
+  a small window; closing it would need `O_NOFOLLOW` + `fchmod` (a `libc` dependency), and using it
+  requires write access to termscp's configuration directory, which already allows replacing the
+  files themselves.
 - `write_private_file_atomic(path, f)`: writes to a private temporary file in the same directory,
   `fsync`s it and renames it over `path` (if `path` is a symlink, its target is replaced).
 - On non-Unix platforms these behave like the plain `std::fs` functions (the files live in the user
@@ -39,7 +42,7 @@ Fixes findings **F3**, **F4**, **F8** and the log file part of **F6** from the s
 
 - `FileStorage::set_key` writes `.bookmarks.key` with `create_private_file` and then sets it
   read-only for the owner (`0400`); it never has group/other permissions. An existing read-only key
-  file can now be replaced.
+  file can now be replaced (on Windows the read-only attribute is cleared first).
 - `ConfigClient::write_config` uses `create_private_file`; `BookmarksClient::write_bookmarks` uses
   `write_private_file_atomic` (private and atomic).
 - Migration at startup (`environment::init_config_dir`): the configuration directory and `.ssh/` are
@@ -65,6 +68,13 @@ Fixes findings **F3**, **F4**, **F8** and the log file part of **F6** from the s
 - When bookmarks are loaded, secrets in a legacy format are re-encrypted as `v2` and the file is
   rewritten atomically (temporary file + rename). Secrets which can't be decrypted are left untouched
   in the file.
+- Safeguards for the migration, because legacy CBC is not authenticated and with a wrong key it can
+  occasionally "decrypt" to garbage:
+  - before the first migration the original file is copied to `bookmarks.toml.pre-v2.bak` (`0600`,
+    never overwritten). If the backup can't be written, nothing is migrated;
+  - a CBC secret is migrated only if the key is confirmed (another secret in an authenticated
+    format, legacy GCM or `v2`, decrypts with it) or its plaintext has no control characters;
+    otherwise it is left unchanged.
 - A secret that can't be decrypted (wrong key, corrupted data) is returned as `None`, so termscp
   asks for it, instead of sending the encrypted value as the password. The log message does not
   contain the encrypted value.
@@ -98,7 +108,10 @@ Relevant new tests:
 - `utils::crypto`: `v2` roundtrip, legacy `magic-crypt` vector `z4Z6LpcpYqBW4+bkIok+5A==`, legacy
   GCM, wrong key, tampered `v2`, no legacy fallback for `v2:` values;
 - `system::bookmarks_client`: `should_migrate_legacy_secrets_to_v2` (legacy file → `v2` without data
-  loss), `should_drop_password_encrypted_with_another_key`, decryption failures give `None`,
+  loss, backup kept), `should_not_migrate_unconfirmed_cbc_secret_with_control_chars`,
+  `should_migrate_cbc_secret_with_control_chars_when_key_is_confirmed`,
+  `should_not_overwrite_existing_backup`, `should_not_migrate_when_backup_fails`,
+  `should_drop_password_encrypted_with_another_key`, decryption failures give `None`,
   `should_store_bookmarks_and_key_with_private_permissions_without_keyring` (Unix);
 - `utils::fs_secure`, `system::config_client`, `system::environment`, `system::keys::filestorage`,
   `utils::file`: file and directory modes on Unix (`#[cfg(unix)]`), migration of existing files,
