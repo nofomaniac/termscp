@@ -60,11 +60,131 @@ pub fn join_remote(base: &Path, name: impl AsRef<Path>) -> PathBuf {
 /// Join `name` to `base`, which lives on a remote filesystem when `remote` is true.
 ///
 /// Remote paths are joined with [`join_remote`], local ones with [`Path::join`].
+///
+/// `name` is used as-is, so it may contain separators or be absolute. Use it only for
+/// names typed by the user; for the name of an entry listed by the other side of a
+/// transfer use [`join_entry_path`].
 pub fn join_path(base: &Path, name: impl AsRef<Path>, remote: bool) -> PathBuf {
     if remote {
         join_remote(base, name)
     } else {
         base.join(name)
+    }
+}
+
+/// Why a file name received from a server can't be used on the local filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidName {
+    #[error("the name is empty")]
+    Empty,
+    #[error("\".\" and \"..\" are not file names")]
+    DotName,
+    #[error("the name contains a path separator")]
+    Separator,
+    #[error("the name contains ':'")]
+    Colon,
+    #[error("the name contains control characters")]
+    ControlChar,
+    #[error("the name contains characters not allowed on Windows")]
+    WindowsInvalidChar,
+    #[error("the name is reserved on Windows")]
+    WindowsReserved,
+    #[error("the name ends with a dot or a space")]
+    TrailingDotOrSpace,
+    #[error("the path leaves the destination directory")]
+    OutsideDestination,
+}
+
+/// Checks that `name`, the name of an entry listed by a remote server, is a single
+/// path component that can be created on the local filesystem.
+///
+/// On every platform it rejects an empty name, `.`, `..`, and names containing `/`, `\`,
+/// `:` or control characters (NUL included). On Windows it also applies
+/// [`check_windows_name`].
+pub fn sanitize_remote_entry_name(name: &str) -> Result<&str, InvalidName> {
+    if name.is_empty() {
+        return Err(InvalidName::Empty);
+    }
+    if name == "." || name == ".." {
+        return Err(InvalidName::DotName);
+    }
+    if name.contains(['/', '\\']) {
+        return Err(InvalidName::Separator);
+    }
+    // A drive prefix (`C:`) or an NTFS alternate data stream (`file:stream`) on Windows.
+    if name.contains(':') {
+        return Err(InvalidName::Colon);
+    }
+    if name.chars().any(char::is_control) {
+        return Err(InvalidName::ControlChar);
+    }
+    #[cfg(windows)]
+    check_windows_name(name)?;
+    Ok(name)
+}
+
+/// Windows-only rules for a file name: device names (`CON`, `NUL`, `COM1`…, with or
+/// without an extension), names ending with a dot or a space, and `<>"|?*`.
+///
+/// Kept separate from [`sanitize_remote_entry_name`] so that it can be tested on every
+/// platform, but it is only enforced on Windows: on other systems names like `aux.c` or
+/// `con.h` are ordinary files and rejecting them would break legitimate downloads.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_windows_name(name: &str) -> Result<(), InvalidName> {
+    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    if name.contains(['<', '>', '"', '|', '?', '*']) {
+        return Err(InvalidName::WindowsInvalidChar);
+    }
+    if name.ends_with(['.', ' ']) {
+        return Err(InvalidName::TrailingDotOrSpace);
+    }
+    // The device name is matched on the part before the first dot, ignoring case and
+    // trailing spaces (`con.txt`, `NUL .tar.gz`).
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    let is_numbered_device = ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+        })
+    });
+    if RESERVED.contains(&stem.as_str()) || is_numbered_device {
+        return Err(InvalidName::WindowsReserved);
+    }
+    Ok(())
+}
+
+/// Returns whether `path` lies strictly inside `base`, comparing the paths lexically
+/// after [`normalize`].
+pub fn is_within(base: &Path, path: &Path) -> bool {
+    let base = normalize(base);
+    let path = normalize(path);
+    path != base && path.starts_with(&base)
+}
+
+/// Joins the name of an entry received from a server to the local directory `base`.
+///
+/// The name must pass [`sanitize_remote_entry_name`], and the result must stay inside
+/// `base` (see [`is_within`]).
+pub fn join_local_entry(base: &Path, name: &str) -> Result<PathBuf, InvalidName> {
+    let path = base.join(sanitize_remote_entry_name(name)?);
+    if is_within(base, &path) {
+        Ok(path)
+    } else {
+        Err(InvalidName::OutsideDestination)
+    }
+}
+
+/// Joins the name of an entry listed by the source side of a transfer to the destination
+/// directory `base`, which lives on a remote filesystem when `remote` is true.
+///
+/// Remote destinations get the name unchanged through [`join_remote`]; local ones go
+/// through [`join_local_entry`].
+pub fn join_entry_path(base: &Path, name: &str, remote: bool) -> Result<PathBuf, InvalidName> {
+    if remote {
+        Ok(join_remote(base, name))
+    } else {
+        join_local_entry(base, name)
     }
 }
 
@@ -306,6 +426,154 @@ mod test {
             absolutize_remote(base, Path::new(OsStr::from_bytes(b"old/../a\xfe"))).as_os_str(),
             expected
         );
+    }
+
+    #[test]
+    fn sanitize_accepts_ordinary_names() {
+        for name in [
+            "file.txt",
+            "my file (1).tar.gz",
+            ".bashrc",
+            "...",
+            "zażółć gęślą jaźń.txt",
+            "日本語ファイル.md",
+            "emoji 🦀.rs",
+        ] {
+            assert_eq!(sanitize_remote_entry_name(name), Ok(name), "{name}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sanitize_does_not_apply_windows_rules_elsewhere() {
+        for name in ["aux.c", "con.txt", "trailing dot.", "trailing space "] {
+            assert_eq!(sanitize_remote_entry_name(name), Ok(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn sanitize_rejects_unsafe_names() {
+        for (name, reason) in [
+            ("", InvalidName::Empty),
+            (".", InvalidName::DotName),
+            ("..", InvalidName::DotName),
+            ("a/b", InvalidName::Separator),
+            ("/etc/passwd", InvalidName::Separator),
+            (r"..\..\x.bat", InvalidName::Separator),
+            (r"C:\x", InvalidName::Separator),
+            ("C:", InvalidName::Colon),
+            ("file.txt:stream", InvalidName::Colon),
+            ("x\u{0}y", InvalidName::ControlChar),
+            ("x\ny", InvalidName::ControlChar),
+            ("x\u{7f}", InvalidName::ControlChar),
+            ("x\u{9b}y", InvalidName::ControlChar),
+        ] {
+            assert_eq!(sanitize_remote_entry_name(name), Err(reason), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn windows_rules() {
+        for name in [
+            "con.txt",
+            "CON",
+            "nul",
+            "Aux.tar.gz",
+            "COM1",
+            "lpt9.log",
+            "com\u{b9}",
+        ] {
+            assert_eq!(
+                check_windows_name(name),
+                Err(InvalidName::WindowsReserved),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            check_windows_name("NUL .txt"),
+            Err(InvalidName::WindowsReserved)
+        );
+        assert_eq!(
+            check_windows_name("x."),
+            Err(InvalidName::TrailingDotOrSpace)
+        );
+        assert_eq!(
+            check_windows_name("x "),
+            Err(InvalidName::TrailingDotOrSpace)
+        );
+        assert_eq!(
+            check_windows_name("a?b"),
+            Err(InvalidName::WindowsInvalidChar)
+        );
+        for name in [
+            "console.txt",
+            "COM10",
+            "lpt",
+            "nul_file",
+            "my file.txt",
+            "zażółć.txt",
+        ] {
+            assert_eq!(check_windows_name(name), Ok(()), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sanitize_applies_windows_rules_on_windows() {
+        assert_eq!(
+            sanitize_remote_entry_name("con.txt"),
+            Err(InvalidName::WindowsReserved)
+        );
+        assert_eq!(
+            sanitize_remote_entry_name("x."),
+            Err(InvalidName::TrailingDotOrSpace)
+        );
+    }
+
+    #[test]
+    fn join_local_entry_stays_in_base() {
+        let base = Path::new("downloads").join("tmp");
+        assert_eq!(
+            join_local_entry(&base, "zażółć 1.txt"),
+            Ok(base.join("zażółć 1.txt"))
+        );
+        for name in [
+            r"..\..\x.bat",
+            r"C:\x",
+            "a/b",
+            "..",
+            "/etc/passwd",
+            "x\u{0}y",
+        ] {
+            assert!(join_local_entry(&base, name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn join_entry_path_keeps_remote_names_unchanged() {
+        // remote destinations get the name as the server sent it, with forward slashes
+        assert_eq!(
+            join_entry_path(Path::new("/home/user"), "a:b", true)
+                .unwrap()
+                .as_os_str(),
+            "/home/user/a:b"
+        );
+        assert_eq!(
+            join_entry_path(Path::new("/home/user"), "a:b", false),
+            Err(InvalidName::Colon)
+        );
+    }
+
+    #[test]
+    fn is_within_checks_lexically() {
+        let base = Path::new("/home/user/dl");
+        assert!(is_within(base, Path::new("/home/user/dl/a")));
+        assert!(is_within(base, Path::new("/home/user/dl/a/./b")));
+        assert!(!is_within(base, Path::new("/home/user/dl")));
+        assert!(!is_within(base, Path::new("/home/user/dl/..")));
+        assert!(!is_within(base, Path::new("/home/user/dl/../x")));
+        assert!(!is_within(base, Path::new("/home/user/dl2")));
+        assert!(!is_within(base, Path::new("/etc/passwd")));
     }
 
     #[test]

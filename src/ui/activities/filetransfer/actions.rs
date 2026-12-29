@@ -15,7 +15,7 @@ use super::{
     TransferPayload, UiMsg,
 };
 use crate::explorer::FileExplorer;
-use crate::utils::path::join_path;
+use crate::utils::path::{InvalidName, join_entry_path, join_path};
 
 // actions
 pub(crate) mod change_dir;
@@ -104,6 +104,29 @@ pub(crate) fn retarget_queue(
             (entry, target)
         })
         .collect()
+}
+
+/// Entries left out of a transfer queue, with the reason.
+type SkippedEntries = Vec<(File, InvalidName)>;
+
+/// Like [`retarget_queue`], for entries listed by the other side of a transfer.
+///
+/// When `dest_dir` is local, an entry whose name is not a safe local file name is left
+/// out and returned in the second list (see [`join_entry_path`]).
+pub(crate) fn retarget_transfer_queue(
+    entries: Vec<(File, PathBuf)>,
+    dest_dir: &Path,
+    remote_dest: bool,
+) -> (Vec<(File, PathBuf)>, SkippedEntries) {
+    let mut retargeted = Vec::with_capacity(entries.len());
+    let mut skipped = Vec::new();
+    for (entry, _) in entries {
+        match join_entry_path(dest_dir, &entry.name(), remote_dest) {
+            Ok(target) => retargeted.push((entry, target)),
+            Err(err) => skipped.push((entry, err)),
+        }
+    }
+    (retargeted, skipped)
 }
 
 impl FileTransferActivity {
@@ -296,6 +319,26 @@ mod test {
 
         // compared as string: `Path` equality ignores the separator on Windows
         assert_eq!(targets[0].1.to_str().unwrap(), "/home/user/tmp/a.txt");
+    }
+
+    #[test]
+    fn plan_retargeted_download_skips_unsafe_names() {
+        let ok = make_fsentry("/src/a b.txt", false);
+        let bad = make_fsentry(r"/src/..\..\x.bat", false);
+        let entries = vec![
+            (ok.clone(), PathBuf::from("/queued/a b.txt")),
+            (bad.clone(), PathBuf::from("/queued/x.bat")),
+        ];
+        let dest_dir = PathBuf::from("backup");
+
+        let (targets, skipped) = retarget_transfer_queue(entries.clone(), &dest_dir, false);
+        assert_eq!(targets, vec![(ok.clone(), dest_dir.join("a b.txt"))]);
+        assert_eq!(skipped, vec![(bad.clone(), InvalidName::Separator)]);
+
+        // remote destinations get the names unchanged
+        let (targets, skipped) = retarget_transfer_queue(entries, Path::new("/srv"), true);
+        assert!(skipped.is_empty());
+        assert_eq!(targets[1].1.as_os_str(), r"/srv/..\..\x.bat");
     }
 
     #[test]

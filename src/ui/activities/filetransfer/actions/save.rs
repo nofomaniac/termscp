@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use super::{
     File, FileTransferActivity, LogLevel, Msg, PendingActionMsg, SelectedFile, TransferOpts,
-    TransferPayload, retarget_queue,
+    TransferPayload, retarget_queue, retarget_transfer_queue,
 };
 use crate::host::HostBridge;
 use crate::utils::path::{join_path, join_remote};
@@ -64,8 +64,21 @@ impl FileTransferActivity {
         let wrkdir: PathBuf = self.remote().wrkdir.clone();
         match self.get_local_selected_entries() {
             SelectedFile::One(entry) => {
-                let file_to_check =
-                    Self::transfer_destination(&wrkdir, &entry, opts.save_as.as_deref(), true);
+                let file_to_check = match Self::transfer_destination(
+                    &wrkdir,
+                    &entry,
+                    opts.save_as.as_deref(),
+                    true,
+                ) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.log_and_alert(
+                            LogLevel::Error,
+                            format!("Could not upload file: {err}"),
+                        );
+                        return;
+                    }
+                };
                 if self.config().get_prompt_on_file_replace()
                     && self.file_exists(file_to_check.as_path(), false)
                     && !self
@@ -125,12 +138,21 @@ impl FileTransferActivity {
         let wrkdir: PathBuf = self.host_bridge().wrkdir.clone();
         match self.get_remote_selected_entries() {
             SelectedFile::One(entry) => {
-                let file_to_check = Self::transfer_destination(
+                let file_to_check = match Self::transfer_destination(
                     &wrkdir,
                     &entry,
                     opts.save_as.as_deref(),
                     self.host_bridge_is_remote(),
-                );
+                ) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.log_and_alert(
+                            LogLevel::Error,
+                            format!("Could not download \"{}\": {err}", entry.path().display()),
+                        );
+                        return;
+                    }
+                };
                 if self.config().get_prompt_on_file_replace()
                     && self.file_exists(file_to_check.as_path(), true)
                     && !self
@@ -156,11 +178,13 @@ impl FileTransferActivity {
                 let entries = match opts.save_as {
                     Some(save_as) => {
                         let remote_dest = self.host_bridge_is_remote();
-                        retarget_queue(
+                        let (entries, skipped) = retarget_transfer_queue(
                             entries,
                             &join_path(&wrkdir, save_as, remote_dest),
                             remote_dest,
-                        )
+                        );
+                        self.log_skipped_entries(&skipped);
+                        entries
                     }
                     None => entries,
                 };

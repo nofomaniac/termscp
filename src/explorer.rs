@@ -15,7 +15,7 @@ use formatter::Formatter;
 // Ext
 use remotefs::fs::File;
 
-use crate::utils::path::join_path;
+use crate::utils::path::{InvalidName, join_entry_path};
 
 bitflags! {
     /// ExplorerOpts are bit options which provides different behaviours to `FileExplorer`
@@ -165,15 +165,24 @@ impl FileExplorer {
     ///
     /// `dst` is the destination *directory*; each entry is enqueued with its own
     /// file name appended, so the stored destination is the full target path.
-    pub fn enqueue_all(&mut self, dst: &Path, remote_dest: bool) {
+    ///
+    /// When `dst` is local, the names come from a server: entries whose name is not a
+    /// safe local file name (see [`join_entry_path`]) are not enqueued and are returned.
+    pub fn enqueue_all(&mut self, dst: &Path, remote_dest: bool) -> Vec<(PathBuf, InvalidName)> {
         let files: Vec<_> = self.iter_files().map(|f| f.path.clone()).collect();
+        let mut skipped = Vec::new();
         for file in files {
             let dest = match file.file_name() {
-                Some(name) => join_path(dst, name, remote_dest),
-                None => dst.to_path_buf(),
+                Some(name) => join_entry_path(dst, &name.to_string_lossy(), remote_dest),
+                None if remote_dest => Ok(dst.to_path_buf()),
+                None => Err(InvalidName::Empty),
             };
-            self.enqueue(&file, &dest);
+            match dest {
+                Ok(dest) => self.enqueue(&file, &dest),
+                Err(err) => skipped.push((file, err)),
+            }
         }
+        skipped
     }
 
     /// Get enqueued files
@@ -686,6 +695,32 @@ mod tests {
             queue.get(Path::new("b.txt")).unwrap().as_os_str(),
             "/remote/dir/b.txt"
         );
+    }
+
+    #[test]
+    fn test_should_not_enqueue_unsafe_names_into_local_dir() {
+        let mut explorer: FileExplorer = FileExplorer::default();
+        explorer.set_files(vec![
+            make_fs_entry("/srv/a.txt", false),
+            make_fs_entry("/srv/a:b", false),
+        ]);
+        let dst = Path::new("downloads");
+        let skipped = explorer.enqueue_all(dst, false);
+        assert_eq!(
+            skipped,
+            vec![(PathBuf::from("/srv/a:b"), InvalidName::Colon)]
+        );
+        let queue = explorer.enqueued();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue.get(Path::new("/srv/a.txt")).unwrap(),
+            &dst.join("a.txt")
+        );
+        // remote destinations take every name
+        let mut explorer: FileExplorer = FileExplorer::default();
+        explorer.set_files(vec![make_fs_entry("/home/a:b", false)]);
+        assert!(explorer.enqueue_all(Path::new("/srv"), true).is_empty());
+        assert_eq!(explorer.enqueued().len(), 1);
     }
 
     fn make_fs_entry(name: &str, is_dir: bool) -> File {

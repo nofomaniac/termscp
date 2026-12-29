@@ -50,11 +50,11 @@ impl FileTransferActivity {
         // Download file
         let tmpfile: String =
             match self.get_cache_tmp_name(&entry.name(), entry.extension().as_deref()) {
-                None => {
-                    self.log(LogLevel::Error, String::from("Could not create tempdir"));
+                Err(err) => {
+                    self.log(LogLevel::Error, err);
                     return;
                 }
-                Some(p) => p,
+                Ok(p) => p,
             };
         let cache: PathBuf = match self.cache.as_ref() {
             None => {
@@ -89,11 +89,11 @@ impl FileTransferActivity {
         // Download file
         let tmpfile: String =
             match self.get_cache_tmp_name(&entry.name(), entry.extension().as_deref()) {
-                None => {
-                    self.log(LogLevel::Error, String::from("Could not create tempdir"));
+                Err(err) => {
+                    self.log(LogLevel::Error, err);
                     return;
                 }
-                Some(p) => p,
+                Ok(p) => p,
             };
         let cache: PathBuf = match self.cache.as_ref() {
             None => {
