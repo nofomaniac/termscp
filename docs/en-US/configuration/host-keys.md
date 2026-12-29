@@ -12,10 +12,16 @@ termscp looks up the host key in:
 1. your user known hosts files: the `UserKnownHostsFile` option of your SSH
    configuration, by default `~/.ssh/known_hosts` and `~/.ssh/known_hosts2`;
 2. the global known hosts files: the `GlobalKnownHostsFile` option, by default
-   `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2` (Unix only);
+   `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2` on Unix,
+   `%ProgramData%\ssh\ssh_known_hosts` on Windows;
 3. termscp's own `known_hosts` file, in the termscp configuration directory
    (`~/.config/termscp/known_hosts` on Linux and macOS,
    `%USERPROFILE%\.termscp\known_hosts` on Windows).
+
+If `UserKnownHostsFile` is `none` or `/dev/null` for a host, you don't want host
+keys to be remembered: termscp's own file is then neither read nor written for
+that host, and an unknown host can only be accepted with
+`StrictHostKeyChecking no`.
 
 The OpenSSH files are only read; termscp never modifies them. Keys you trust
 from termscp are written to termscp's own file, which is created readable only
@@ -42,17 +48,30 @@ server). If you choose **Trust and connect**, the key is added to termscp's
 `known_hosts` file and termscp connects again. If you choose **Disconnect**,
 the connection is aborted.
 
-If the host is already known with a key of a different type, the popup lists the
-known keys: be careful, this may also be a sign of an attack.
-
 ## Changed host keys
 
 If the server presents a key different from the one recorded for the host, the
-connection is always refused. The error message shows the recorded and the new
-SHA256 fingerprints and the file and line of the recorded key. This may mean
-that someone is intercepting the connection (man-in-the-middle attack), or that
-the server's host key was replaced. If you are sure the change is legitimate,
-remove the old line from the indicated file and connect again.
+connection is always refused, whatever the `StrictHostKeyChecking` option is.
+The error message shows the recorded and the new SHA256 fingerprints and the
+file and line of the recorded key. This may mean that someone is intercepting
+the connection (man-in-the-middle attack), or that the server's host key was
+replaced. If you are sure the change is legitimate, remove the old line from
+the indicated file and connect again.
+
+The same applies when only keys of other types are recorded for the host (for
+example an `ssh-rsa` key is recorded, and the server presents an `ssh-ed25519`
+key). termscp does not restrict the negotiated host key algorithms to the
+recorded ones as OpenSSH does, so this can also happen with a legitimate server
+which prefers another key type. In that case, after verifying the fingerprint
+with the server administrator, add the server's key of that type to your
+`known_hosts`, for example:
+
+```sh
+ssh-keyscan -p 22 example.com >> ~/.ssh/known_hosts
+```
+
+(`ssh-keyscan` does not authenticate the keys: compare the fingerprints, e.g.
+with `ssh-keygen -lf ~/.ssh/known_hosts`, before connecting.)
 
 ## StrictHostKeyChecking
 
@@ -60,12 +79,12 @@ The `StrictHostKeyChecking` option of your SSH configuration (see
 [Configuration](configuration.md), the SSH configuration path) is honoured for
 each host:
 
-| Value              | Unknown host                                   | Changed key |
-| ------------------ | ---------------------------------------------- | ----------- |
-| `ask` (default)    | ask the user                                   | refused     |
-| `yes`              | refused                                        | refused     |
-| `accept-new`       | accepted and stored in termscp's `known_hosts` | refused     |
-| `no` / `off`       | accepted (a warning is written in the log)     | refused     |
+| Value              | Unknown host                                   | Changed key or other key type |
+| ------------------ | ---------------------------------------------- | ----------------------------- |
+| `ask` (default)    | ask the user                                   | refused                       |
+| `yes`              | refused                                        | refused                       |
+| `accept-new`       | accepted and stored in termscp's `known_hosts` | refused                       |
+| `no` / `off`       | accepted (a warning is written in the log)     | refused                       |
 
 ## Host certificates
 
