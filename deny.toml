@@ -68,4 +68,6 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# TEMPORARY: patched remotefs/remotefs-ssh with SSH host key verification (see
+# `[patch.crates-io]` in Cargo.toml). Remove once a fixed remotefs-ssh is released.
+allow-git = ["https://github.com/nofomaniac/remotefs-rs"]

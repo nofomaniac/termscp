@@ -53,6 +53,14 @@ impl SshKeyStorage {
         })
     }
 
+    /// Key explicitly configured for `host` and `username`: from termscp key storage or from
+    /// `IdentityFile` in the SSH configuration. The default identity files are not considered.
+    pub fn configured_key(&self, host: &str, username: &str) -> Option<PathBuf> {
+        self.resolve_host_in_termscp_storage(host, username)
+            .map(Path::to_path_buf)
+            .or_else(|| self.resolve_host_in_ssh2_configuration(host))
+    }
+
     /// Get default SSH identity files that SSH would normally try
     /// This mirrors the behavior of OpenSSH client
     fn get_default_identity_files(&self) -> Vec<PathBuf> {
@@ -196,6 +204,19 @@ Host test
     fn test_system_sshkey_storage_empty() {
         let storage: SshKeyStorage = SshKeyStorage::default();
         assert_eq!(storage.hosts.len(), 0);
+        // the default identity files are never "configured" keys
+        assert!(storage.configured_key("deskichup", "veeso").is_none());
+    }
+
+    #[test]
+    fn should_return_configured_key() {
+        let mut storage: SshKeyStorage = SshKeyStorage::default();
+        storage.add_key("deskichup", "veeso", PathBuf::from("/tmp/omar"));
+        assert_eq!(
+            storage.configured_key("deskichup", "veeso"),
+            Some(PathBuf::from("/tmp/omar"))
+        );
+        assert!(storage.configured_key("deskichup", "other").is_none());
     }
 
     #[test]

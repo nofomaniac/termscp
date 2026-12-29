@@ -607,6 +607,7 @@ mod tests {
                 s3: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
         );
         bookmarks.insert(
@@ -623,6 +624,7 @@ mod tests {
                 s3: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
         );
         bookmarks.insert(
@@ -647,6 +649,7 @@ mod tests {
                 kube: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
         );
         bookmarks.insert(
@@ -667,6 +670,7 @@ mod tests {
                     service_account_key: Some("/keys/archive.json".to_string()),
                 }),
                 smb: None,
+                accept_invalid_certs: false,
             },
         );
         // push kube pod
@@ -690,6 +694,7 @@ mod tests {
                     client_cert: Some("my-cert".to_string()),
                     client_key: Some("my-key".to_string()),
                 }),
+                accept_invalid_certs: false,
             },
         );
 
@@ -712,6 +717,7 @@ mod tests {
                 kube: None,
                 gcs: None,
                 smb: smb_params,
+                accept_invalid_certs: false,
             },
         );
         let mut recents: HashMap<String, Bookmark> = HashMap::with_capacity(1);
@@ -729,6 +735,7 @@ mod tests {
                 kube: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
         );
         let tmpfile: tempfile::NamedTempFile = tempfile::NamedTempFile::new().unwrap();

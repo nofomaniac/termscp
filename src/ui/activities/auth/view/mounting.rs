@@ -595,6 +595,26 @@ impl AuthActivity {
         }
     }
 
+    pub(in crate::ui::activities::auth) fn mount_ftps_accept_invalid_certs(
+        &mut self,
+        form_tab: FormTab,
+        accept_invalid_certs: bool,
+    ) {
+        let color = self.theme().auth_password;
+        let id = Self::form_tab_id(form_tab, AuthFormId::FtpsAcceptInvalidCerts);
+        if let Err(err) = self.app.remount(
+            id,
+            Box::new(components::RadioFtpsAcceptInvalidCerts::new(
+                accept_invalid_certs,
+                form_tab,
+                color,
+            )),
+            vec![],
+        ) {
+            error!("Failed to remount component: {err}");
+        }
+    }
+
     pub(in crate::ui::activities::auth) fn mount_kube_namespace(
         &mut self,
         form_tab: FormTab,

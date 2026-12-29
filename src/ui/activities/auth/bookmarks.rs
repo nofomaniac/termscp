@@ -273,6 +273,7 @@ impl AuthActivity {
         self.mount_port(form_tab, params.port);
         self.mount_username(form_tab, params.username.as_deref().unwrap_or(""));
         self.mount_password(form_tab, params.password.as_deref().unwrap_or(""));
+        self.mount_ftps_accept_invalid_certs(form_tab, params.accept_invalid_certs);
     }
 
     fn load_bookmark_s3_into_gui(&mut self, form_tab: FormTab, params: AwsS3Params) {

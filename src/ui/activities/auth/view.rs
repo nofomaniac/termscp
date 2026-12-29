@@ -56,6 +56,7 @@ impl AuthActivity {
         self.mount_port(FormTab::HostBridge, 22);
         self.mount_username(FormTab::HostBridge, "");
         self.mount_password(FormTab::HostBridge, "");
+        self.mount_ftps_accept_invalid_certs(FormTab::HostBridge, false);
         self.mount_gcs_bucket(FormTab::HostBridge, "");
         self.mount_gcs_endpoint(FormTab::HostBridge, DEFAULT_GCS_ENDPOINT);
         self.mount_gcs_service_account_key(FormTab::HostBridge, "");
@@ -95,6 +96,7 @@ impl AuthActivity {
         );
         self.mount_username(FormTab::Remote, "");
         self.mount_password(FormTab::Remote, "");
+        self.mount_ftps_accept_invalid_certs(FormTab::Remote, false);
         self.mount_gcs_bucket(FormTab::Remote, "");
         self.mount_gcs_endpoint(FormTab::Remote, DEFAULT_GCS_ENDPOINT);
         self.mount_gcs_service_account_key(FormTab::Remote, "");

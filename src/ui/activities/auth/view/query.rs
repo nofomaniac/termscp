@@ -23,11 +23,29 @@ impl AuthActivity {
         let port = self.get_input_port(form_tab);
         let username = self.get_input_username(form_tab);
         let password = self.get_input_password(form_tab);
+        let accept_invalid_certs =
+            self.is_ftps(form_tab) && self.get_input_ftps_accept_invalid_certs(form_tab);
         GenericProtocolParams::default()
             .address(addr)
             .port(port)
             .username(username)
             .password(password)
+            .accept_invalid_certs(accept_invalid_certs)
+    }
+
+    pub(in crate::ui::activities::auth) fn get_input_ftps_accept_invalid_certs(
+        &self,
+        form_tab: FormTab,
+    ) -> bool {
+        match self.app.state(&Self::form_tab_id(
+            form_tab,
+            AuthFormId::FtpsAcceptInvalidCerts,
+        )) {
+            Ok(State::Single(StateValue::Usize(opt))) => {
+                components::RadioFtpsAcceptInvalidCerts::opt_to_value(opt)
+            }
+            _ => false,
+        }
     }
 
     pub(in crate::ui::activities::auth) fn get_s3_params_input(

@@ -8,6 +8,7 @@ pub mod bookmarks_client;
 pub mod config_client;
 pub mod environment;
 mod keys;
+pub mod known_hosts;
 pub mod logging;
 pub mod notifications;
 pub mod sshkey_storage;

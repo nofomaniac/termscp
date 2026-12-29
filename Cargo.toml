@@ -48,6 +48,7 @@ content_inspector = "0.2"
 dirs = "7"
 edit = "0.1"
 hkdf = "0.13"
+hmac = "0.13"
 jiff = "1"
 keyring-core = "1"
 lazy-regex = "3"
@@ -67,10 +68,12 @@ remotefs-smb = { version = "1", default-features = false, optional = true, featu
 remotefs-ssh = { version = "1", default-features = false, features = ["russh"] }
 remotefs-webdav = { version = "1", features = ["tokio"] }
 rpassword = "7"
+russh = "0.65"
 self_update = { version = "1", default-features = false, features = ["archive-tar", "archive-zip", "compression-tar-gz", "compression-zip-deflate", "github", "progress-bar", "reqwest", "rustls"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.11"
 sha2 = "0.11"
 shellexpand = "3"
 simplelog = "0.12"
@@ -110,6 +113,14 @@ serial_test = "4"
 
 [build-dependencies]
 cfg_aliases = "0.2"
+
+# TEMPORARY: SSH host key verification (`SshOpts::host_key_verifier`) is not released in
+# `remotefs-ssh` yet. Use the patched 1.2.1 from the fork until a fixed release is published,
+# then remove this section. `remotefs` is patched too, so that every remotefs-* crate shares the
+# same `remotefs` (the fork's remotefs-ssh depends on it by path).
+[patch.crates-io]
+remotefs = { git = "https://github.com/nofomaniac/remotefs-rs", branch = "feat/host-key-verifier" }
+remotefs-ssh = { git = "https://github.com/nofomaniac/remotefs-rs", branch = "feat/host-key-verifier" }
 
 [[bin]]
 name = "termscp"

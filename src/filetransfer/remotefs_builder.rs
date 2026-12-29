@@ -2,7 +2,8 @@
 //!
 //! Remotefs client builder
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use remotefs::RemoteFs;
 use remotefs_aws_s3::AwsS3Fs;
@@ -21,6 +22,7 @@ use remotefs_ssh::{
     NoCheckServerKey, RusshScpFs, RusshSftpFs, SshAgentIdentity, SshConfigParseRule, SshOpts,
 };
 use remotefs_webdav::WebDAVFs;
+use russh::keys::{PrivateKey, PublicKey};
 
 #[cfg(smb_unix)]
 use super::params::SmbDialect;
@@ -32,6 +34,8 @@ use super::params::{KubeProtocolParams, WebDAVProtocolParams};
 use super::wrapper::RuntimeRemoteFs;
 use super::{FileTransferProtocol, ProtocolParams};
 use crate::system::config_client::ConfigClient;
+use crate::system::environment;
+use crate::system::known_hosts::{HostKeyPrompt, KNOWN_HOSTS_FILE_NAME, KnownHostsVerifier};
 use crate::system::sshkey_storage::SshKeyStorage;
 
 /// Remotefs builder
@@ -40,11 +44,15 @@ pub struct RemoteFsBuilder;
 impl RemoteFsBuilder {
     /// Build RemoteFs client from protocol and params.
     ///
+    /// SSH host keys are verified against the known hosts files; when the host is unknown, the
+    /// connection fails and the host key is left in `host_key_prompt` for the UI.
+    ///
     /// if protocol and parameters are inconsistent, the function will panic.
     pub fn build(
         protocol: FileTransferProtocol,
         params: ProtocolParams,
         config_client: &ConfigClient,
+        host_key_prompt: &HostKeyPrompt,
     ) -> Result<Box<dyn RemoteFs>, String> {
         match (protocol, params) {
             (FileTransferProtocol::AwsS3, ProtocolParams::AwsS3(params)) => {
@@ -60,12 +68,12 @@ impl RemoteFsBuilder {
             (FileTransferProtocol::Kube, ProtocolParams::Kube(params)) => {
                 Ok(Box::new(Self::kube_client(params)?))
             }
-            (FileTransferProtocol::Scp, ProtocolParams::Generic(params)) => {
-                Ok(Box::new(Self::scp_client(params, config_client)?))
-            }
-            (FileTransferProtocol::Sftp, ProtocolParams::Generic(params)) => {
-                Ok(Box::new(Self::sftp_client(params, config_client)?))
-            }
+            (FileTransferProtocol::Scp, ProtocolParams::Generic(params)) => Ok(Box::new(
+                Self::scp_client(params, config_client, host_key_prompt)?,
+            )),
+            (FileTransferProtocol::Sftp, ProtocolParams::Generic(params)) => Ok(Box::new(
+                Self::sftp_client(params, config_client, host_key_prompt)?,
+            )),
             #[cfg(smb)]
             (FileTransferProtocol::Smb, ProtocolParams::Smb(params)) => {
                 Ok(Box::new(Self::smb_client(params)?))
@@ -145,7 +153,7 @@ impl RemoteFsBuilder {
 
     /// Build ftp client from parameters
     fn ftp_client(params: GenericProtocolParams, secure: bool) -> FtpFs {
-        let mut client = FtpFs::new(params.address, params.port).passive_mode();
+        let mut client = FtpFs::new(params.address.clone(), params.port).passive_mode();
         if let Some(username) = params.username {
             client = client.username(username);
         }
@@ -153,7 +161,15 @@ impl RemoteFsBuilder {
             client = client.password(password);
         }
         if secure {
-            client = client.secure(true, true);
+            // Certificate and host name validation is disabled only if the user explicitly
+            // enabled "accept invalid certificates" for this host.
+            if params.accept_invalid_certs {
+                warn!(
+                    "FTPS: TLS certificate validation is disabled for {}",
+                    params.address
+                );
+            }
+            client = client.secure(params.accept_invalid_certs, params.accept_invalid_certs);
         }
         client
     }
@@ -175,8 +191,9 @@ impl RemoteFsBuilder {
     fn scp_client(
         params: GenericProtocolParams,
         config_client: &ConfigClient,
+        host_key_prompt: &HostKeyPrompt,
     ) -> Result<RuntimeRemoteFs, String> {
-        let opts = Self::build_ssh_opts(params, config_client);
+        let opts = Self::build_ssh_opts(params, config_client, host_key_prompt);
         let runtime = Self::tokio_runtime()?;
         let client =
             RusshScpFs::<NoCheckServerKey>::new(opts).into_blocking(runtime.handle().clone());
@@ -188,8 +205,9 @@ impl RemoteFsBuilder {
     fn sftp_client(
         params: GenericProtocolParams,
         config_client: &ConfigClient,
+        host_key_prompt: &HostKeyPrompt,
     ) -> Result<RuntimeRemoteFs, String> {
-        let opts = Self::build_ssh_opts(params, config_client);
+        let opts = Self::build_ssh_opts(params, config_client, host_key_prompt);
         let runtime = Self::tokio_runtime()?;
         let client =
             RusshSftpFs::<NoCheckServerKey>::new(opts).into_blocking(runtime.handle().clone());
@@ -267,14 +285,27 @@ impl RemoteFsBuilder {
     }
 
     /// Build ssh options from generic protocol params and client configuration
-    fn build_ssh_opts(params: GenericProtocolParams, config_client: &ConfigClient) -> SshOpts {
+    fn build_ssh_opts(
+        params: GenericProtocolParams,
+        config_client: &ConfigClient,
+        host_key_prompt: &HostKeyPrompt,
+    ) -> SshOpts {
+        let username = params.username.clone().or_else(|| whoami::username().ok());
+        let storage = Self::make_ssh_storage(config_client);
+        let agent_identity = Self::ssh_agent_identity(
+            storage.configured_key(&params.address, username.as_deref().unwrap_or_default()),
+        );
+        let verifier = KnownHostsVerifier::new(
+            config_client.get_ssh_config().map(Path::new),
+            Self::termscp_known_hosts_file(),
+            host_key_prompt.clone(),
+        );
         let mut opts = SshOpts::new(params.address.clone())
-            .key_storage(Box::new(Self::make_ssh_storage(config_client)))
-            .ssh_agent_identity(Some(SshAgentIdentity::All))
+            .key_storage(Box::new(storage))
+            .ssh_agent_identity(agent_identity)
+            .host_key_verifier(Arc::new(verifier))
             .port(params.port);
-        if let Some(username) = params.username {
-            opts = opts.username(username);
-        } else if let Ok(username) = whoami::username() {
+        if let Some(username) = username {
             opts = opts.username(username);
         }
         // For SSH protocols, only set password if explicitly provided and non-empty.
@@ -291,6 +322,61 @@ impl RemoteFsBuilder {
             );
         }
         opts
+    }
+
+    /// termscp's own known hosts file, in the configuration directory
+    fn termscp_known_hosts_file() -> Option<PathBuf> {
+        match environment::init_config_dir() {
+            Ok(Some(dir)) => Some(dir.join(KNOWN_HOSTS_FILE_NAME)),
+            Ok(None) => None,
+            Err(err) => {
+                warn!("Could not initialize configuration directory: {err}");
+                None
+            }
+        }
+    }
+
+    /// SSH agent identities to offer to the server.
+    ///
+    /// When a key is configured for the host (termscp key storage or `IdentityFile`), only that
+    /// key is offered from the agent; all agent identities are tried only when no key is
+    /// configured. If the public key of the configured key cannot be read, the agent is not used.
+    fn ssh_agent_identity(configured_key: Option<PathBuf>) -> Option<SshAgentIdentity> {
+        let Some(key_path) = configured_key else {
+            return Some(SshAgentIdentity::All);
+        };
+        match Self::public_key_blob(&key_path) {
+            Some(blob) => Some(SshAgentIdentity::Pubkey(blob)),
+            None => {
+                warn!(
+                    "Could not read the public key of {}: SSH agent disabled for this connection",
+                    key_path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Read the public key blob (SSH wire format) of a key file: the file itself if it is a
+    /// public key, `<file>.pub`, or the public part of the private key.
+    fn public_key_blob(path: &Path) -> Option<Vec<u8>> {
+        let parse_public = |path: &Path| -> Option<PublicKey> {
+            let content = std::fs::read_to_string(path).ok()?;
+            PublicKey::from_openssh(content.trim()).ok()
+        };
+        let mut pub_path = path.as_os_str().to_owned();
+        pub_path.push(".pub");
+        let public_key = parse_public(path)
+            .or_else(|| parse_public(Path::new(&pub_path)))
+            .or_else(|| {
+                let content = std::fs::read(path).ok()?;
+                PrivateKey::from_openssh(content)
+                    .ok()
+                    .map(|key| key.public_key().clone())
+            })?;
+        PublicKey::from(public_key.key_data().clone())
+            .to_bytes()
+            .ok()
     }
 
     /// Make ssh storage from `ConfigClient` if possible, empty otherwise (empty is implicit if degraded)
@@ -332,7 +418,13 @@ mod test {
         );
         let config_client = get_config_client();
         assert!(
-            RemoteFsBuilder::build(FileTransferProtocol::AwsS3, params, &config_client).is_ok()
+            RemoteFsBuilder::build(
+                FileTransferProtocol::AwsS3,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
         );
     }
 
@@ -346,8 +438,72 @@ mod test {
                 FileTransferProtocol::GoogleCloudStorage,
                 params,
                 &config_client,
+                &HostKeyPrompt::default(),
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn should_build_ftps_fs_accepting_invalid_certs() {
+        let params = ProtocolParams::Generic(
+            GenericProtocolParams::default()
+                .address("127.0.0.1")
+                .port(21)
+                .accept_invalid_certs(true),
+        );
+        let config_client = get_config_client();
+        assert!(
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Ftp(true),
+                params,
+                &config_client,
+                &HostKeyPrompt::default(),
+            )
+            .is_ok()
+        );
+    }
+
+    const ED25519_PUBLIC_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+
+    #[test]
+    fn should_use_all_agent_identities_without_configured_key() {
+        assert_eq!(
+            RemoteFsBuilder::ssh_agent_identity(None),
+            Some(SshAgentIdentity::All)
+        );
+    }
+
+    #[test]
+    fn should_use_only_configured_key_from_agent() {
+        let dir = TempDir::new().unwrap();
+        let key_path = dir.path().join("id_ed25519");
+        // private key unreadable as key, public key next to it
+        std::fs::write(&key_path, "not a key").unwrap();
+        std::fs::write(dir.path().join("id_ed25519.pub"), ED25519_PUBLIC_KEY).unwrap();
+        let expected = PublicKey::from_openssh(ED25519_PUBLIC_KEY)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        assert_eq!(
+            RemoteFsBuilder::ssh_agent_identity(Some(key_path)),
+            Some(SshAgentIdentity::Pubkey(expected.clone()))
+        );
+        // IdentityFile pointing to the public key
+        let pub_path = dir.path().join("id_ed25519.pub");
+        assert_eq!(
+            RemoteFsBuilder::ssh_agent_identity(Some(pub_path)),
+            Some(SshAgentIdentity::Pubkey(expected))
+        );
+    }
+
+    #[test]
+    fn should_disable_agent_when_configured_key_is_unreadable() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(
+            RemoteFsBuilder::ssh_agent_identity(Some(dir.path().join("missing"))),
+            None
         );
     }
 
@@ -403,7 +559,13 @@ mod test {
         );
         let config_client = get_config_client();
         assert!(
-            RemoteFsBuilder::build(FileTransferProtocol::Ftp(true), params, &config_client).is_ok()
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Ftp(true),
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
         );
     }
 
@@ -417,7 +579,15 @@ mod test {
             client_key: Some("client_key".to_string()),
         });
         let config_client = get_config_client();
-        assert!(RemoteFsBuilder::build(FileTransferProtocol::Kube, params, &config_client).is_ok());
+        assert!(
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Kube,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -430,7 +600,15 @@ mod test {
                 .password(Some("qwerty123")),
         );
         let config_client = get_config_client();
-        assert!(RemoteFsBuilder::build(FileTransferProtocol::Scp, params, &config_client).is_ok());
+        assert!(
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Scp,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -443,7 +621,15 @@ mod test {
                 .password(Some("qwerty123")),
         );
         let config_client = get_config_client();
-        assert!(RemoteFsBuilder::build(FileTransferProtocol::Sftp, params, &config_client).is_ok());
+        assert!(
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Sftp,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -452,7 +638,15 @@ mod test {
     fn should_build_smb_fs() {
         let params = ProtocolParams::Smb(SmbParams::new("localhost", "share"));
         let config_client = get_config_client();
-        assert!(RemoteFsBuilder::build(FileTransferProtocol::Smb, params, &config_client).is_ok());
+        assert!(
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Smb,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -489,7 +683,15 @@ mod test {
         let params =
             ProtocolParams::Smb(SmbParams::new("localhost", "share").dialect(SmbDialect::Smb1));
         let config_client = get_config_client();
-        assert!(RemoteFsBuilder::build(FileTransferProtocol::Smb, params, &config_client).is_ok());
+        assert!(
+            RemoteFsBuilder::build(
+                FileTransferProtocol::Smb,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -503,7 +705,13 @@ mod test {
         );
         let config_client = get_config_client();
         assert!(
-            RemoteFsBuilder::build(FileTransferProtocol::AwsS3, params, &config_client).is_err()
+            RemoteFsBuilder::build(
+                FileTransferProtocol::AwsS3,
+                params,
+                &config_client,
+                &HostKeyPrompt::default()
+            )
+            .is_err()
         );
     }
 

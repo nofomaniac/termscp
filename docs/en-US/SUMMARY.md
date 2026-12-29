@@ -23,6 +23,7 @@
 - [Configuration](configuration/configuration.md)
 - [File explorer format](configuration/explorer-format.md)
 - [SSH key storage](configuration/ssh-keys.md)
+- [SSH host key verification](configuration/host-keys.md)
 - [Themes](configuration/themes.md)
 - [Notifications](configuration/notifications.md)
 - [Logging](configuration/logging.md)

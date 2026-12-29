@@ -23,6 +23,7 @@
 - [配置](configuration/configuration.md)
 - [文件浏览器格式](configuration/explorer-format.md)
 - [SSH 密钥存储](configuration/ssh-keys.md)
+- [SSH 主机密钥验证](configuration/host-keys.md)
 - [主题](configuration/themes.md)
 - [通知](configuration/notifications.md)
 - [日志](configuration/logging.md)

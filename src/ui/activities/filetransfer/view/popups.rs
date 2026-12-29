@@ -114,6 +114,31 @@ impl FileTransferActivity {
         self.redraw = true;
     }
 
+    /// Mount the popup asking whether to trust an unknown SSH host key
+    pub(in crate::ui::activities::filetransfer) fn mount_host_key_popup(
+        &mut self,
+        unknown: &crate::system::known_hosts::UnknownHostKey,
+    ) {
+        let color = self.theme().misc_quit_dialog;
+        ui_result(self.app.remount(
+            Id::HostKeyInfo,
+            Box::new(components::HostKeyInfo::new(unknown, color)),
+            vec![],
+        ));
+        ui_result(self.app.remount(
+            Id::HostKeyPopup,
+            Box::new(components::HostKeyPopup::new(color)),
+            vec![],
+        ));
+        ui_result(self.app.active(&Id::HostKeyPopup));
+    }
+
+    /// Umount the host key popup
+    pub(in crate::ui::activities::filetransfer) fn umount_host_key_popup(&mut self) {
+        let _ = self.app.umount(&Id::HostKeyPopup);
+        let _ = self.app.umount(&Id::HostKeyInfo);
+    }
+
     /// Mount quit popup
     pub(in crate::ui::activities::filetransfer) fn mount_quit(&mut self) {
         // Protocol
