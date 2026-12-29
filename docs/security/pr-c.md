@@ -40,6 +40,16 @@
   - Bookmark `SmbParams` has no secrets and keeps its derived `Debug`.
   - `FileTransferParams`, `ProtocolParams`, `HostBridgeParams`, `UserHosts`
     keep the derived `Debug`; they delegate to the impls above.
+- Display strings and `INFO` log lines no longer show credentials embedded
+  in URLs:
+  - `ProtocolParams::host_name()` masks the WebDAV URI. The file transfer
+    activity now uses it for `get_hostname`, so "Established connection with
+    ...", pane titles, the "Disconnecting from ..." popup, and the CLI password
+    prompt are all masked.
+  - `get_connection_msg` masks the WebDAV URI and the S3/GCS endpoint, both in
+    the log and in the "Connecting to ..." popup.
+  - In the auth form, the bookmark/recent labels (`fmt_recent`) mask the
+    WebDAV URI, the S3/GCS endpoint, and the Kube cluster URL.
 - `config/serialization.rs`: TRACE logs now print only the size of the
   serialized or read data, not its content. The deserialized value is still
   logged through the masking `Debug` impls.

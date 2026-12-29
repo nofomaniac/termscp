@@ -7,6 +7,7 @@ use super::*;
 use crate::filetransfer::FileTransferParams;
 #[cfg(posix)]
 use crate::filetransfer::params::SmbDialect;
+use crate::filetransfer::params::redact::{redact_opt_url, redact_url};
 use crate::filetransfer::params::{
     AwsS3Params, GenericProtocolParams, GoogleCloudStorageParams, KubeProtocolParams,
     ProtocolParams, SmbParams, WebDAVProtocolParams,
@@ -546,7 +547,7 @@ impl AuthActivity {
                 format!(
                     "{}://{}{} ({}) {}",
                     protocol,
-                    s3.endpoint.unwrap_or_default(),
+                    redact_opt_url(&s3.endpoint).unwrap_or_default(),
                     s3.bucket_name,
                     s3.region.as_deref().unwrap_or("custom"),
                     profile
@@ -566,9 +567,9 @@ impl AuthActivity {
                 "{protocol}://{} ({}){remote_path}",
                 params.bucket_name,
                 if params.endpoint.is_empty() {
-                    crate::filetransfer::params::DEFAULT_GCS_ENDPOINT
+                    crate::filetransfer::params::DEFAULT_GCS_ENDPOINT.into()
                 } else {
-                    params.endpoint.as_str()
+                    redact_url(&params.endpoint)
                 },
             ),
             ProtocolParams::Kube(params) => {
@@ -580,9 +581,7 @@ impl AuthActivity {
                         .as_deref()
                         .map(|x| format!("/{x}"))
                         .unwrap_or_else(|| String::from("default")),
-                    params
-                        .cluster_url
-                        .as_deref()
+                    redact_opt_url(&params.cluster_url)
                         .map(|x| format!("@{x}"))
                         .unwrap_or_default()
                 )
@@ -606,7 +605,46 @@ impl AuthActivity {
                 };
                 format!("\\\\{username}{}\\{}", params.address, params.share)
             }
-            ProtocolParams::WebDAV(params) => params.uri,
+            ProtocolParams::WebDAV(params) => redact_url(&params.uri).into_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+
+    use super::*;
+    use crate::filetransfer::FileTransferProtocol;
+
+    #[test]
+    fn fmt_recent_should_mask_url_credentials() {
+        let cases = [
+            ProtocolParams::WebDAV(WebDAVProtocolParams {
+                uri: "https://u:dav-secret@dav.example.com".to_string(),
+                username: "u".to_string(),
+                password: "pw-secret".to_string(),
+            }),
+            ProtocolParams::AwsS3(
+                AwsS3Params::new("bucket", None, None).endpoint(Some("http://k:s3-secret@minio")),
+            ),
+            ProtocolParams::GoogleCloudStorage(
+                GoogleCloudStorageParams::new("bucket").endpoint("http://u:gcs-secret@gcs.local"),
+            ),
+            ProtocolParams::Kube(KubeProtocolParams {
+                namespace: None,
+                cluster_url: Some("https://a:kube-secret@k8s.example.com".to_string()),
+                username: None,
+                client_cert: None,
+                client_key: None,
+            }),
+        ];
+        for params in cases {
+            let s = AuthActivity::fmt_bookmark(
+                "test",
+                FileTransferParams::new(FileTransferProtocol::WebDAV, params),
+            );
+            assert!(!s.contains("secret"), "{s}");
+            assert!(s.contains("***@"), "{s}");
         }
     }
 }

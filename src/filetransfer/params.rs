@@ -100,6 +100,9 @@ impl ProtocolParams {
         }
     }
 
+    /// Returns a host name suitable for display and logging.
+    ///
+    /// Credentials embedded in URLs (e.g. `https://user:pass@host`) are masked.
     pub fn host_name(&self) -> String {
         match self {
             ProtocolParams::AwsS3(params) => params.bucket_name.clone(),
@@ -111,7 +114,7 @@ impl ProtocolParams {
                 .cloned()
                 .unwrap_or_else(|| String::from("default")),
             ProtocolParams::Smb(params) => params.address.clone(),
-            ProtocolParams::WebDAV(params) => params.uri.clone(),
+            ProtocolParams::WebDAV(params) => redact::redact_url(&params.uri).into_owned(),
         }
     }
 }
@@ -504,6 +507,25 @@ mod test {
         // Password not set: must still be rendered as None
         let dbg = format!("{:?}", GenericProtocolParams::default());
         assert!(dbg.contains("password: None"), "{dbg}");
+    }
+
+    #[test]
+    fn host_name_should_mask_url_credentials() {
+        let params = ProtocolParams::WebDAV(WebDAVProtocolParams {
+            uri: "https://user:url-secret@dav.example.com/remote.php".to_string(),
+            username: "user".to_string(),
+            password: "dav-secret".to_string(),
+        });
+        assert_eq!(params.host_name(), "https://***@dav.example.com/remote.php");
+        let params = ProtocolParams::WebDAV(WebDAVProtocolParams {
+            uri: "https://dav.example.com".to_string(),
+            username: "user".to_string(),
+            password: "dav-secret".to_string(),
+        });
+        assert_eq!(params.host_name(), "https://dav.example.com");
+        let params =
+            ProtocolParams::Generic(GenericProtocolParams::default().address("example.com"));
+        assert_eq!(params.host_name(), "example.com");
     }
 
     #[test]

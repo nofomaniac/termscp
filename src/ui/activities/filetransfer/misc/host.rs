@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::super::{ConfigClient, FileTransferActivity};
+use crate::filetransfer::params::redact::{redact_opt_url, redact_url};
 use crate::filetransfer::{HostBridgeParams, ProtocolParams};
 use crate::system::environment;
 use crate::utils::path;
@@ -57,17 +58,9 @@ impl FileTransferActivity {
         }
     }
 
+    /// Host name for display and logs; credentials embedded in URLs are masked.
     fn get_hostname(&self, params: &ProtocolParams) -> String {
-        match params {
-            ProtocolParams::Generic(params) => params.address.clone(),
-            ProtocolParams::AwsS3(params) => params.bucket_name.clone(),
-            ProtocolParams::GoogleCloudStorage(params) => params.bucket_name.clone(),
-            ProtocolParams::Kube(params) => {
-                params.namespace.clone().unwrap_or("default".to_string())
-            }
-            ProtocolParams::Smb(params) => params.address.clone(),
-            ProtocolParams::WebDAV(params) => params.uri.clone(),
-        }
+        params.host_name()
     }
 
     /// Get connection message to show to client
@@ -85,7 +78,7 @@ impl FileTransferActivity {
             ProtocolParams::AwsS3(params) => {
                 info!(
                     "Client is not connected to remote; connecting to {}{} ({})",
-                    params.endpoint.as_deref().unwrap_or(""),
+                    redact_opt_url(&params.endpoint).unwrap_or_default(),
                     params.bucket_name,
                     params.region.as_deref().unwrap_or("custom")
                 );
@@ -94,7 +87,7 @@ impl FileTransferActivity {
             ProtocolParams::GoogleCloudStorage(params) => format!(
                 "Connecting to GCS bucket '{bucket}' at {endpoint}…",
                 bucket = params.bucket_name,
-                endpoint = params.endpoint,
+                endpoint = redact_url(&params.endpoint),
             ),
             ProtocolParams::Kube(params) => {
                 let namespace = params.namespace.as_deref().unwrap_or("default");
@@ -109,12 +102,47 @@ impl FileTransferActivity {
                 format!("Connecting to \\\\{}\\{}…", params.address, params.share)
             }
             ProtocolParams::WebDAV(params) => {
-                info!(
-                    "Client is not connected to remote; connecting to {}",
-                    params.uri
-                );
-                format!("Connecting to {}…", params.uri)
+                let uri = redact_url(&params.uri);
+                info!("Client is not connected to remote; connecting to {uri}");
+                format!("Connecting to {uri}…")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+
+    use super::*;
+    use crate::filetransfer::params::{
+        AwsS3Params, GoogleCloudStorageParams, WebDAVProtocolParams,
+    };
+
+    #[test]
+    fn connection_msg_should_mask_url_credentials() {
+        let webdav = ProtocolParams::WebDAV(WebDAVProtocolParams {
+            uri: "https://user:uri-secret@dav.example.com/dav".to_string(),
+            username: "user".to_string(),
+            password: "dav-secret".to_string(),
+        });
+        let gcs = ProtocolParams::GoogleCloudStorage(
+            GoogleCloudStorageParams::new("bucket").endpoint("http://u:gcs-secret@gcs.local"),
+        );
+        let s3 = ProtocolParams::AwsS3(
+            AwsS3Params::new("bucket", None, None).endpoint(Some("http://k:s3-secret@minio")),
+        );
+        for params in [webdav, gcs, s3] {
+            let msg = FileTransferActivity::get_connection_msg(&params);
+            assert!(!msg.contains("secret"), "{msg}");
+        }
+        let webdav = ProtocolParams::WebDAV(WebDAVProtocolParams {
+            uri: "https://user:uri-secret@dav.example.com/dav".to_string(),
+            username: "user".to_string(),
+            password: "dav-secret".to_string(),
+        });
+        assert_eq!(
+            FileTransferActivity::get_connection_msg(&webdav),
+            "Connecting to https://***@dav.example.com/dav…"
+        );
     }
 }
