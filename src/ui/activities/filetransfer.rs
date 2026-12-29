@@ -39,6 +39,7 @@ use crate::filetransfer::{
 };
 use crate::host::RemoteBridged;
 use crate::system::config_client::ConfigClient;
+use crate::system::known_hosts::{HostKeyPrompt, UnknownHostKey};
 use crate::system::watcher::FsWatcher;
 use crate::utils::path::join_path;
 
@@ -66,6 +67,8 @@ enum Id {
     FooterBar,
     GlobalListener,
     GotoPopup,
+    HostKeyInfo,
+    HostKeyPopup,
     KeybindingsPopup,
     Log,
     MkdirPopup,
@@ -181,6 +184,8 @@ enum UiMsg {
     MarkClear,
 
     Quit,
+    /// Do not trust the unknown SSH host key and abort the connection
+    RejectHostKey,
     ShowChmodPopup,
     ShowCopyPopup,
     ShowDeletePopup,
@@ -203,6 +208,8 @@ enum UiMsg {
     ShowWatcherPopup,
     ToggleHiddenFiles,
     ToggleSyncBrowsing,
+    /// Trust the unknown SSH host key and connect again
+    TrustHostKey,
     WindowResized,
 }
 
@@ -258,6 +265,10 @@ pub struct FileTransferActivity {
     cache: Option<TempDir>,
     /// Fs watcher
     fswatcher: Option<FsWatcher>,
+    /// Unknown SSH host keys rejected by the host key verifier
+    host_key_prompt: HostKeyPrompt,
+    /// Unknown SSH host key the user is being asked to trust
+    pending_host_key: Option<UnknownHostKey>,
 }
 
 impl FileTransferActivity {
@@ -269,8 +280,11 @@ impl FileTransferActivity {
     ) -> Result<Self, String> {
         // Get config client
         let config_client: ConfigClient = Self::init_config_client();
+        // Unknown SSH host keys are left here by the host key verifier, to ask the user
+        let host_key_prompt = HostKeyPrompt::default();
         // init host bridge
-        let host_bridge = HostBridgeBuilder::build(host_bridge_params, &config_client)?;
+        let host_bridge =
+            HostBridgeBuilder::build(host_bridge_params, &config_client, &host_key_prompt)?;
         let host_bridge_connected = host_bridge.is_localhost();
         let enable_fs_watcher = host_bridge.is_localhost();
         // Build remote client, wrapped as HostBridge via RemoteBridged
@@ -278,6 +292,7 @@ impl FileTransferActivity {
             remote_params.protocol,
             remote_params.params.clone(),
             &config_client,
+            &host_key_prompt,
         )?;
         let remote_fs: Box<dyn crate::host::HostBridge> =
             Box::new(RemoteBridged::from(remote_client));
@@ -304,6 +319,8 @@ impl FileTransferActivity {
             walkdir: WalkdirStates::default(),
             transfer: TransferStates::default(),
             cache: TempDir::new().ok(),
+            host_key_prompt,
+            pending_host_key: None,
             fswatcher: if enable_fs_watcher {
                 FsWatcher::init(Duration::from_secs(5)).ok()
             } else {
@@ -492,6 +509,7 @@ impl Activity for FileTransferActivity {
         if (!self.browser.local_pane_mut().fs.is_connected()
             || !self.browser.local_pane().connected)
             && !self.app.mounted(&Id::FatalPopup)
+            && !self.app.mounted(&Id::HostKeyPopup)
             && !self.browser.local_pane().fs.is_localhost()
         {
             let host_bridge_params = self.context().host_bridge_params().unwrap();
@@ -510,6 +528,7 @@ impl Activity for FileTransferActivity {
         if (!self.browser.remote_pane_mut().fs.is_connected()
             || !self.browser.remote_pane().connected)
             && !self.app.mounted(&Id::FatalPopup)
+            && !self.app.mounted(&Id::HostKeyPopup)
             && self.browser.local_pane_mut().fs.is_connected()
         {
             let ftparams = self.context().remote_params().unwrap();

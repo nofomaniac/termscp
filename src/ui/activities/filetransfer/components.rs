@@ -19,10 +19,10 @@ mod transfer;
 pub use misc::FooterBar;
 pub use popups::{
     ATTR_FILES, ChmodPopup, CopyPopup, DeletePopup, DisconnectPopup, ErrorPopup, FatalPopup,
-    FileInfoPopup, FilterPopup, GotoPopup, KeybindingsPopup, MkdirPopup, NewfilePopup,
-    OpenWithPopup, QuitPopup, RenamePopup, ReplacePopup, SaveAsPopup, SortingPopup, StatusBarLocal,
-    StatusBarRemote, SymlinkPopup, SyncBrowsingMkdirPopup, TransferProgressBar, WaitPopup,
-    WalkdirWaitPopup, WatchedPathsList, WatcherPopup,
+    FileInfoPopup, FilterPopup, GotoPopup, HostKeyInfo, HostKeyPopup, KeybindingsPopup, MkdirPopup,
+    NewfilePopup, OpenWithPopup, QuitPopup, RenamePopup, ReplacePopup, SaveAsPopup, SortingPopup,
+    StatusBarLocal, StatusBarRemote, SymlinkPopup, SyncBrowsingMkdirPopup, TransferProgressBar,
+    WaitPopup, WalkdirWaitPopup, WatchedPathsList, WatcherPopup, host_key_info_lines,
 };
 pub use transfer::{ExplorerFind, ExplorerFuzzy, ExplorerLocal, ExplorerRemote};
 

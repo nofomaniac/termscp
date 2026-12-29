@@ -4757,8 +4757,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "remotefs"
 version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0a9321d206c33d31396a38daf61ac2385f3e6199cbb772f2dd3e398a7962362"
+source = "git+https://github.com/nofomaniac/remotefs-rs?branch=feat%2Fhost-key-verifier#fce0d4d8777948518ac0f22f47392268faa0c2f9"
 dependencies = [
  "async-trait",
  "futures-io",
@@ -4850,8 +4849,7 @@ dependencies = [
 [[package]]
 name = "remotefs-ssh"
 version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d17bb3b8c0f44c15391bbeec4f5ac570e52daac9e13bebb76318e0b37ab7bcb"
+source = "git+https://github.com/nofomaniac/remotefs-rs?branch=feat%2Fhost-key-verifier#fce0d4d8777948518ac0f22f47392268faa0c2f9"
 dependencies = [
  "futures-io",
  "if-addrs",
@@ -6045,6 +6043,7 @@ dependencies = [
  "dbus-secret-service-keyring-store",
  "dirs 7.0.0",
  "edit",
+ "hmac 0.13.0",
  "jiff 1.0.3",
  "keyring-core",
  "lazy-regex",
@@ -6066,11 +6065,13 @@ dependencies = [
  "remotefs-ssh",
  "remotefs-webdav",
  "rpassword",
+ "russh",
  "self_update",
  "semver",
  "serde",
  "serde_json",
  "serial_test",
+ "sha1 0.11.0",
  "shellexpand",
  "simplelog",
  "ssh2-config",

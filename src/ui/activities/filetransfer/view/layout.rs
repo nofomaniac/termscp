@@ -166,6 +166,7 @@ impl FileTransferActivity {
             // @! Draw popups — first mounted popup in priority order wins
             let popup_priority = [
                 Id::FatalPopup,
+                Id::HostKeyPopup,
                 Id::CopyPopup,
                 Id::ChmodPopup,
                 Id::FilterPopup,
@@ -206,6 +207,25 @@ impl FileTransferActivity {
                         .draw_in(f.area());
                         f.render_widget(Clear, popup);
                         self.app.view(popup_id, f, popup);
+                    }
+                    // Unknown SSH host key: information above the trust/disconnect choice
+                    Id::HostKeyPopup => {
+                        let info_lines = self
+                            .pending_host_key
+                            .as_ref()
+                            .map(|unknown| components::host_key_info_lines(unknown).len())
+                            .unwrap_or(4) as u16;
+                        // borders + some room for wrapped lines
+                        let info_height = info_lines + 4;
+                        let popup = Popup(Size::Percentage(70), Size::Unit(info_height + 3))
+                            .draw_in(f.area());
+                        f.render_widget(Clear, popup);
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(info_height), Constraint::Length(3)])
+                            .split(popup);
+                        self.app.view(&Id::HostKeyInfo, f, chunks[0]);
+                        self.app.view(&Id::HostKeyPopup, f, chunks[1]);
                     }
                     Id::TransferProgressBarPartial | Id::TransferProgressBarFull => {
                         // Each gauge occupies 3 rows. During the pre-scan phase only the single
@@ -380,6 +400,7 @@ impl FileTransferActivity {
             Id::FatalPopup,
             Id::FileInfoPopup,
             Id::GotoPopup,
+            Id::HostKeyPopup,
             Id::KeybindingsPopup,
             Id::MkdirPopup,
             Id::NewfilePopup,

@@ -343,6 +343,8 @@ impl FileTransferActivity {
             UiMsg::CloseCopyPopup => self.umount_copy(),
             UiMsg::CloseDeletePopup => self.umount_radio_delete(),
             UiMsg::CloseDisconnectPopup => self.umount_disconnect(),
+            UiMsg::TrustHostKey => self.trust_pending_host_key(),
+            UiMsg::RejectHostKey => self.reject_pending_host_key(),
             UiMsg::CloseErrorPopup => self.umount_error(),
             UiMsg::CloseExecPopup => {
                 self.browser.toggle_terminal(false);
