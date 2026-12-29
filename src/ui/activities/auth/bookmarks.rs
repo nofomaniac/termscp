@@ -10,6 +10,9 @@ use crate::filetransfer::params::{
     KubeProtocolParams, ProtocolParams, SmbParams, WebDAVProtocolParams,
 };
 
+/// Shown when a bookmark with secrets is saved while the encryption key is not in the keyring
+const SECRETS_KEY_IN_FILE_INFO: &str = "The system keyring is not available: the key used to encrypt saved passwords is stored in a file in the termscp configuration directory. Saved passwords are protected only by the permissions of that file.";
+
 impl AuthActivity {
     /// Delete bookmark
     pub(super) fn del_bookmark(&mut self, idx: usize) {
@@ -75,8 +78,13 @@ impl AuthActivity {
                 self.mount_error(format!("Could not save bookmark: {err}"));
                 return;
             }
+            let secrets_key_in_file =
+                bookmarks_cli.key_stored_in_file() && bookmarks_cli.bookmark_has_secrets(&name);
             // Save bookmarks
             self.write_bookmarks();
+            if secrets_key_in_file {
+                self.mount_info(SECRETS_KEY_IN_FILE_INFO);
+            }
             // Remove `name` from bookmarks if exists
             self.bookmarks_list.retain(|b| b.as_str() != name.as_str());
             // Push bookmark to list and sort
