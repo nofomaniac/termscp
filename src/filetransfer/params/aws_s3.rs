@@ -3,8 +3,14 @@
 //! Defines the runtime connection parameters used to build AWS S3 and
 //! S3-compatible remote filesystem clients.
 
+use std::fmt;
+
+use super::redact::{redact_opt, redact_opt_url};
+
 /// Connection parameters for AWS S3 protocol
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually so that credentials never end up in logs.
+#[derive(Clone)]
 pub struct AwsS3Params {
     /// Target bucket name.
     pub bucket_name: String,
@@ -24,6 +30,22 @@ pub struct AwsS3Params {
     pub session_token: Option<String>,
     /// Whether to force path-style bucket addressing.
     pub new_path_style: bool,
+}
+
+impl fmt::Debug for AwsS3Params {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsS3Params")
+            .field("bucket_name", &self.bucket_name)
+            .field("region", &self.region)
+            .field("endpoint", &redact_opt_url(&self.endpoint))
+            .field("profile", &self.profile)
+            .field("access_key", &self.access_key)
+            .field("secret_access_key", &redact_opt(&self.secret_access_key))
+            .field("security_token", &redact_opt(&self.security_token))
+            .field("session_token", &redact_opt(&self.session_token))
+            .field("new_path_style", &self.new_path_style)
+            .finish()
+    }
 }
 
 // -- S3 params
@@ -131,5 +153,27 @@ mod test {
         assert_eq!(params.security_token.as_deref().unwrap(), "omar");
         assert_eq!(params.session_token.as_deref().unwrap(), "gerry-scotti");
         assert_eq!(params.new_path_style, true);
+    }
+
+    #[test]
+    fn debug_should_mask_secrets() {
+        let params = AwsS3Params::new("my-bucket", Some("eu-west-1"), Some("test"))
+            .endpoint(Some("http://minio.local:9000"))
+            .access_key(Some("AKIAEXAMPLE"))
+            .secret_access_key(Some("secret-access-key-value"))
+            .security_token(Some("security-token-value"))
+            .session_token(Some("session-token-value"));
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("secret-access-key-value"), "{dbg}");
+        assert!(!dbg.contains("security-token-value"), "{dbg}");
+        assert!(!dbg.contains("session-token-value"), "{dbg}");
+        assert!(dbg.contains("secret_access_key: Some(\"***\")"), "{dbg}");
+        assert!(dbg.contains("my-bucket"), "{dbg}");
+        assert!(dbg.contains("eu-west-1"), "{dbg}");
+        assert!(dbg.contains("minio.local:9000"), "{dbg}");
+        assert!(dbg.contains("AKIAEXAMPLE"), "{dbg}");
+        // unset secrets stay None
+        let dbg = format!("{:?}", AwsS3Params::new("my-bucket", None, None));
+        assert!(dbg.contains("session_token: None"), "{dbg}");
     }
 }

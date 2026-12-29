@@ -5,9 +5,11 @@
 mod aws_s3;
 mod google_cloud_storage;
 mod kube;
+pub(crate) mod redact;
 mod smb;
 mod webdav;
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use self::aws_s3::AwsS3Params;
@@ -115,12 +117,25 @@ impl ProtocolParams {
 }
 
 /// Protocol params used by most common protocols
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually so that the password never ends up in logs.
+#[derive(Clone)]
 pub struct GenericProtocolParams {
     pub address: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl fmt::Debug for GenericProtocolParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericProtocolParams")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redact::redact_opt(&self.password))
+            .finish()
+    }
 }
 
 impl FileTransferParams {
@@ -459,5 +474,49 @@ mod test {
                 .unwrap(),
             "secret"
         );
+    }
+
+    #[test]
+    fn generic_params_debug_should_mask_password() {
+        let params = GenericProtocolParams::default()
+            .address("example.com")
+            .port(2222)
+            .username(Some("omar"))
+            .password(Some("hunter2-secret"));
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("hunter2-secret"), "{dbg}");
+        assert!(dbg.contains("password: Some(\"***\")"), "{dbg}");
+        assert!(dbg.contains("example.com"), "{dbg}");
+        assert!(dbg.contains("2222"), "{dbg}");
+        assert!(dbg.contains("omar"), "{dbg}");
+        // Password not set: must still be rendered as None
+        let dbg = format!("{:?}", GenericProtocolParams::default());
+        assert!(dbg.contains("password: None"), "{dbg}");
+    }
+
+    #[test]
+    fn nested_params_debug_should_mask_secrets() {
+        let params = FileTransferParams::new(
+            FileTransferProtocol::Sftp,
+            ProtocolParams::Generic(
+                GenericProtocolParams::default()
+                    .address("example.com")
+                    .password(Some("hunter2-secret")),
+            ),
+        );
+        let bridge = HostBridgeParams::Remote(FileTransferProtocol::Sftp, params.params.clone());
+        for dbg in [format!("{params:?}"), format!("{bridge:?}")] {
+            assert!(!dbg.contains("hunter2-secret"), "{dbg}");
+            assert!(dbg.contains("example.com"), "{dbg}");
+        }
+        let params = ProtocolParams::WebDAV(WebDAVProtocolParams {
+            uri: "https://user:url-secret@dav.example.com/remote.php".to_string(),
+            username: "user".to_string(),
+            password: "dav-secret".to_string(),
+        });
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("dav-secret"), "{dbg}");
+        assert!(!dbg.contains("url-secret"), "{dbg}");
+        assert!(dbg.contains("dav.example.com"), "{dbg}");
     }
 }

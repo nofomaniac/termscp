@@ -3,7 +3,11 @@
 //! Defines the runtime connection parameters used to build SMB remote
 //! filesystem clients.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+use super::redact::redact_opt;
 
 /// SMB protocol family requested for a connection.
 ///
@@ -24,7 +28,9 @@ pub enum SmbDialect {
 }
 
 /// Connection parameters for SMB protocol
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually so that the password never ends up in logs.
+#[derive(Clone)]
 pub struct SmbParams {
     /// Hostname or address of the SMB server.
     pub address: String,
@@ -42,6 +48,22 @@ pub struct SmbParams {
     pub workgroup: Option<String>,
     /// Requested SMB protocol family. Enforced on POSIX platforms only.
     pub dialect: SmbDialect,
+}
+
+impl fmt::Debug for SmbParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("SmbParams");
+        s.field("address", &self.address);
+        #[cfg(posix)]
+        s.field("port", &self.port);
+        s.field("share", &self.share);
+        s.field("username", &self.username);
+        s.field("password", &redact_opt(&self.password));
+        #[cfg(posix)]
+        s.field("workgroup", &self.workgroup);
+        s.field("dialect", &self.dialect);
+        s.finish()
+    }
 }
 
 // -- SMB params
@@ -202,6 +224,19 @@ mod test {
         let w: Wrapper = toml::from_str("dialect = \"smb3\"").unwrap();
         assert_eq!(w.dialect, SmbDialect::Smb3);
         assert!(toml::from_str::<Wrapper>("dialect = \"SMB3\"").is_err());
+    }
+
+    #[test]
+    fn debug_should_mask_password() {
+        let params = SmbParams::new("smb.example.com", "share")
+            .username(Some("omar"))
+            .password(Some("smb-password-value"));
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("smb-password-value"), "{dbg}");
+        assert!(dbg.contains("password: Some(\"***\")"), "{dbg}");
+        assert!(dbg.contains("smb.example.com"), "{dbg}");
+        assert!(dbg.contains("share"), "{dbg}");
+        assert!(dbg.contains("omar"), "{dbg}");
     }
 
     #[derive(serde::Serialize, serde::Deserialize)]

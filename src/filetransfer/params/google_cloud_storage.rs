@@ -3,11 +3,19 @@
 //! Defines the runtime connection parameters used to build Google Cloud
 //! Storage clients.
 
+use std::fmt;
+
+use super::redact::redact_url;
+
 /// Google Cloud Storage's default JSON API endpoint.
 pub const DEFAULT_GCS_ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// Connection parameters for Google Cloud Storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is implemented manually so that credentials embedded in the
+/// endpoint URL never end up in logs. `service_account_key` is a file path,
+/// not key material.
+#[derive(Clone, PartialEq, Eq)]
 pub struct GoogleCloudStorageParams {
     /// Target bucket name.
     pub bucket_name: String,
@@ -15,6 +23,16 @@ pub struct GoogleCloudStorageParams {
     pub endpoint: String,
     /// Optional path to a service-account JSON file.
     pub service_account_key: Option<String>,
+}
+
+impl fmt::Debug for GoogleCloudStorageParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleCloudStorageParams")
+            .field("bucket_name", &self.bucket_name)
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("service_account_key", &self.service_account_key)
+            .finish()
+    }
 }
 
 impl GoogleCloudStorageParams {
@@ -73,5 +91,17 @@ mod tests {
             params.service_account_key.as_deref(),
             Some("credentials.json")
         );
+    }
+
+    #[test]
+    fn debug_should_mask_endpoint_credentials() {
+        let params = GoogleCloudStorageParams::new("my-bucket")
+            .endpoint("http://user:gcs-secret@127.0.0.1:4443")
+            .service_account_key(Some("credentials.json"));
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("gcs-secret"), "{dbg}");
+        assert!(dbg.contains("http://***@127.0.0.1:4443"), "{dbg}");
+        assert!(dbg.contains("my-bucket"), "{dbg}");
+        assert!(dbg.contains("credentials.json"), "{dbg}");
     }
 }

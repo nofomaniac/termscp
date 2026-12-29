@@ -24,5 +24,8 @@ alias termscp to make it persistent.
 
 ## Security
 
-The log file does not contain any plaintext password. It exposes the same
-information as the sibling `bookmarks` file.
+termscp masks secrets (passwords, S3 secret access keys and tokens, and
+credentials embedded in URLs) as `***` when it writes connection parameters
+and bookmarks to the log, also at `TRACE` level. The log can still contain host
+names, user names, bucket names, and paths, so review it before attaching it
+to a public issue.
