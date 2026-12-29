@@ -80,6 +80,12 @@ pub fn tighten_permissions(path: &Path, mode: u32) -> io::Result<()> {
         if metadata.file_type().is_symlink() {
             return Ok(());
         }
+        // NOTE: there is a window between `symlink_metadata` and `set_permissions` in which
+        // the entry could be replaced by a symlink. Closing it would need
+        // `open(O_NOFOLLOW | O_NONBLOCK)` + `fchmod`, i.e. a `libc` dependency, and would
+        // fail on entries the owner can't read. Exploiting it requires write access to
+        // termscp's configuration directory, which already allows replacing the files
+        // themselves, so the check is kept simple. Also, the mode is only ever narrowed.
         let current = metadata.permissions().mode() & 0o7777;
         let tightened = current & mode;
         if tightened != current {

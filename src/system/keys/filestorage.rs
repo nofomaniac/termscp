@@ -72,6 +72,15 @@ impl KeyStorage for FileStorage {
                 Permissions::from_mode(fs_secure::PRIVATE_FILE_MODE),
             );
         }
+        #[cfg(not(posix))]
+        if let Ok(metadata) = std::fs::metadata(key_file.as_path()) {
+            let mut permissions: Permissions = metadata.permissions();
+            if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(key_file.as_path(), permissions);
+            }
+        }
         // Write key; the file is accessible only by the owner
         match fs_secure::create_private_file(key_file.as_path()) {
             Ok(mut file) => {

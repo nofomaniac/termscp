@@ -88,10 +88,21 @@ impl BookmarksClient {
             }
             // Re-encrypt secrets stored with a legacy format
             if client.migrate_legacy_secrets() {
-                info!("Re-encrypted bookmarks secrets with the current format");
-                if let Err(err) = client.write_bookmarks() {
-                    // Not fatal: the old file is left untouched and is still readable
-                    error!("Failed to write migrated bookmarks: {}", err);
+                // Keep a copy of the original file, since legacy CBC secrets are not
+                // authenticated and a wrong key could go unnoticed
+                match client.backup_legacy_bookmarks() {
+                    Ok(()) => {
+                        info!("Re-encrypted bookmarks secrets with the current format");
+                        if let Err(err) = client.write_bookmarks() {
+                            // Not fatal: the old file is left untouched and is still readable
+                            error!("Failed to write migrated bookmarks: {}", err);
+                        }
+                    }
+                    Err(err) => {
+                        error!("Could not back up bookmarks; skipping migration: {}", err);
+                        // Discard the migrated secrets, so they are never written without backup
+                        client.read_bookmarks()?;
+                    }
                 }
             }
         }
@@ -255,17 +266,96 @@ impl BookmarksClient {
         })
     }
 
+    /// Path of the backup of the bookmarks file taken before migrating secrets to `v2`
+    fn legacy_backup_path(&self) -> PathBuf {
+        let mut name = self
+            .bookmarks_file
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+            .unwrap_or_else(|| "bookmarks.toml".into());
+        name.push(".pre-v2.bak");
+        self.bookmarks_file.with_file_name(name)
+    }
+
+    /// Copy the bookmarks file to [`Self::legacy_backup_path`] (owner-only permissions),
+    /// unless a backup already exists.
+    fn backup_legacy_bookmarks(&self) -> std::io::Result<()> {
+        let backup = self.legacy_backup_path();
+        match std::fs::symlink_metadata(&backup) {
+            Ok(m) if m.file_type().is_file() => {
+                debug!("Bookmarks backup {} already exists", backup.display());
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{} exists and is not a regular file",
+                    backup.display()
+                )));
+            }
+            Err(_) => {}
+        }
+        let mut src = std::fs::File::open(self.bookmarks_file.as_path())?;
+        let mut dst = fs_secure::create_private_file(backup.as_path())?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        info!("Saved a backup of the bookmarks to {}", backup.display());
+        Ok(())
+    }
+
+    /// Returns all the secrets stored in bookmarks and recents as `(name, field, secret)`
+    fn iter_secrets_mut(&mut self) -> Vec<(&str, &'static str, &mut Option<String>)> {
+        let mut secrets = Vec::new();
+        for (name, bookmark) in self
+            .hosts
+            .bookmarks
+            .iter_mut()
+            .chain(self.hosts.recents.iter_mut())
+        {
+            secrets.push((name.as_str(), "password", &mut bookmark.password));
+            if let Some(s3) = bookmark.s3.as_mut() {
+                secrets.push((name.as_str(), "access_key", &mut s3.access_key));
+                secrets.push((
+                    name.as_str(),
+                    "secret_access_key",
+                    &mut s3.secret_access_key,
+                ));
+            }
+        }
+        secrets
+    }
+
     /// Re-encrypt with the current format every secret stored with a legacy format.
     /// Secrets which can't be decrypted are left untouched.
+    ///
+    /// Legacy CBC secrets are not authenticated: with a wrong key they may decrypt to
+    /// garbage. They are migrated only if the key is confirmed (another secret was
+    /// decrypted with an authenticated format) or the plaintext has no control characters.
+    ///
     /// Returns whether any secret has been changed.
     fn migrate_legacy_secrets(&mut self) -> bool {
         let key = self.key.clone();
+        let mut secrets = self.iter_secrets_mut();
+        // The key is confirmed if any authenticated (GCM) secret decrypts with it
+        let key_confirmed = secrets.iter().any(|(_, _, secret)| {
+            secret.as_deref().is_some_and(|s| {
+                crypto::decrypt(key.as_str(), s)
+                    .is_ok_and(|(_, format)| format != crypto::SecretFormat::LegacyCbc)
+            })
+        });
         let mut changed = false;
-        let mut migrate = |name: &str, field: &str, secret: &mut Option<String>| {
+        for (name, field, secret) in secrets.iter_mut() {
             let Some(value) = secret.as_mut() else {
-                return;
+                continue;
             };
             match crypto::decrypt(key.as_str(), value.as_str()) {
+                Ok((plain, crypto::SecretFormat::LegacyCbc))
+                    if !key_confirmed && plain.chars().any(char::is_control) =>
+                {
+                    warn!(
+                        "`{}` for bookmark {} may have been decrypted with a wrong key; leaving it unchanged",
+                        field, name
+                    );
+                }
                 Ok((plain, format)) if format.is_legacy() => {
                     match crypto::encrypt(key.as_str(), plain.as_str()) {
                         Ok(encrypted) => {
@@ -283,18 +373,6 @@ impl BookmarksClient {
                     "Could not decrypt `{}` for bookmark {}; leaving it unchanged",
                     field, name
                 ),
-            }
-        };
-        for (name, bookmark) in self
-            .hosts
-            .bookmarks
-            .iter_mut()
-            .chain(self.hosts.recents.iter_mut())
-        {
-            migrate(name, "password", &mut bookmark.password);
-            if let Some(s3) = bookmark.s3.as_mut() {
-                migrate(name, "access_key", &mut s3.access_key);
-                migrate(name, "secret_access_key", &mut s3.secret_access_key);
             }
         }
         changed
@@ -1171,6 +1249,17 @@ secret_access_key = "{legacy_gcm}"
         assert!(!content.contains(&legacy_gcm_access));
         // Secrets which can't be decrypted are kept as they are
         assert!(content.contains(&undecryptable));
+        // A backup of the original file is kept
+        let backup = tmp_dir.path().join("bookmarks.toml.pre-v2.bak");
+        let backup_content = std::fs::read_to_string(&backup).unwrap();
+        assert!(backup_content.contains(&legacy_cbc));
+        assert!(backup_content.contains(&legacy_gcm));
+        #[cfg(posix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let stored = client.hosts.bookmarks.get("raspberry").unwrap();
         assert!(stored.password.as_deref().unwrap().starts_with("v2:"));
 
@@ -1190,6 +1279,123 @@ secret_access_key = "{legacy_gcm}"
         let broken = ftparams_to_tup(client.get_bookmark("broken").unwrap());
         assert_eq!(broken.0, "192.168.1.32");
         assert_eq!(broken.4, None);
+    }
+
+    /// Write a bookmarks file with the provided `(name, password)` entries
+    fn write_bookmarks_file(path: &Path, entries: &[(&str, &str)]) {
+        let mut content = String::new();
+        for (name, password) in entries {
+            content.push_str(&format!(
+                "[bookmarks.{name}]\naddress = \"192.168.1.31\"\nport = 22\nprotocol = \"SFTP\"\nusername = \"pi\"\npassword = \"{password}\"\n\n"
+            ));
+        }
+        content.push_str("[recents]\n");
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn make_key(cfg_path: &Path, key_path: &Path) -> String {
+        BookmarksClient::new(cfg_path, key_path, 16, true)
+            .unwrap()
+            .key
+    }
+
+    #[test]
+    fn should_not_migrate_unconfirmed_cbc_secret_with_control_chars() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let key = make_key(&cfg_path, &key_path);
+        // Looks like garbage produced by a wrong key: must not be re-encrypted
+        let suspicious = encrypt_legacy_cbc(&key, "pass\u{1}word");
+        write_bookmarks_file(&cfg_path, &[("raspberry", &suspicious)]);
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        assert_eq!(
+            client.hosts.bookmarks["raspberry"].password.as_deref(),
+            Some(suspicious.as_str())
+        );
+        assert!(
+            std::fs::read_to_string(&cfg_path)
+                .unwrap()
+                .contains(&suspicious)
+        );
+        assert!(!tmp_dir.path().join("bookmarks.toml.pre-v2.bak").exists());
+    }
+
+    #[test]
+    fn should_migrate_cbc_secret_with_control_chars_when_key_is_confirmed() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let key = make_key(&cfg_path, &key_path);
+        let cbc = encrypt_legacy_cbc(&key, "pass\u{1}word");
+        // An authenticated secret confirms the key
+        let gcm = crypto::test_utils::encrypt_legacy_gcm(&key, "other");
+        write_bookmarks_file(&cfg_path, &[("raspberry", &cbc), ("other", &gcm)]);
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        let stored = client.hosts.bookmarks["raspberry"]
+            .password
+            .clone()
+            .unwrap();
+        assert!(stored.starts_with("v2:"));
+        assert_eq!(
+            ftparams_to_tup(client.get_bookmark("raspberry").unwrap())
+                .4
+                .as_deref(),
+            Some("pass\u{1}word")
+        );
+    }
+
+    #[test]
+    fn should_not_overwrite_existing_backup() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let key = make_key(&cfg_path, &key_path);
+        let backup = tmp_dir.path().join("bookmarks.toml.pre-v2.bak");
+        std::fs::write(&backup, "first backup").unwrap();
+        write_bookmarks_file(
+            &cfg_path,
+            &[("raspberry", &encrypt_legacy_cbc(&key, "mypassword"))],
+        );
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        assert!(
+            client.hosts.bookmarks["raspberry"]
+                .password
+                .as_deref()
+                .unwrap()
+                .starts_with("v2:")
+        );
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "first backup");
+    }
+
+    #[test]
+    fn should_not_migrate_when_backup_fails() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let key = make_key(&cfg_path, &key_path);
+        let legacy = encrypt_legacy_cbc(&key, "mypassword");
+        write_bookmarks_file(&cfg_path, &[("raspberry", &legacy)]);
+        // The backup path is occupied by a directory: the backup can't be written
+        std::fs::create_dir(tmp_dir.path().join("bookmarks.toml.pre-v2.bak")).unwrap();
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        // Neither the file nor the loaded bookmarks are migrated
+        assert!(
+            std::fs::read_to_string(&cfg_path)
+                .unwrap()
+                .contains(&legacy)
+        );
+        assert_eq!(
+            client.hosts.bookmarks["raspberry"].password.as_deref(),
+            Some(legacy.as_str())
+        );
+        // The password still works
+        assert_eq!(
+            ftparams_to_tup(client.get_bookmark("raspberry").unwrap())
+                .4
+                .as_deref(),
+            Some("mypassword")
+        );
     }
 
     #[test]
