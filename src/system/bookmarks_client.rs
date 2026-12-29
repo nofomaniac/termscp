@@ -15,6 +15,7 @@ use crate::config::serialization::{SerializerError, SerializerErrorKind, deseria
 use crate::filetransfer::FileTransferParams;
 use crate::utils::crypto;
 use crate::utils::fmt::fmt_time;
+use crate::utils::fs_secure;
 use crate::utils::random::random_alphanumeric_with_len;
 
 /// Id of the bookmarks key in file storage
@@ -28,6 +29,8 @@ pub struct BookmarksClient {
     hosts: UserHosts,
     bookmarks_file: PathBuf,
     key: String,
+    /// Whether the key is stored in a file instead of the OS keyring
+    key_in_file: bool,
     recents_size: usize,
 }
 
@@ -54,10 +57,20 @@ impl BookmarksClient {
                 .as_ref()
                 .map(|(storage, id)| (storage as &dyn KeyStorage, *id)),
         )?;
+        // Without fallback the key storage is always the file storage; otherwise the key
+        // is in the file when it was reused from it or could not be written to the keyring
+        let key_in_file = match fallback.as_ref() {
+            None => true,
+            Some((storage, id)) => storage.get_key(id).is_ok_and(|k| k == key),
+        };
+        if key_in_file {
+            info!("Bookmarks key is stored in a file; secrets are protected by file permissions");
+        }
         let mut client: BookmarksClient = BookmarksClient {
             hosts: default_hosts,
             bookmarks_file: PathBuf::from(bookmarks_file),
             key,
+            key_in_file,
             recents_size,
         };
         // If bookmark file doesn't exist, initialize it
@@ -72,6 +85,14 @@ impl BookmarksClient {
             if let Err(err) = client.read_bookmarks() {
                 error!("Failed to load bookmarks: {}", err);
                 return Err(err);
+            }
+            // Re-encrypt secrets stored with a legacy format
+            if client.migrate_legacy_secrets() {
+                info!("Re-encrypted bookmarks secrets with the current format");
+                if let Err(err) = client.write_bookmarks() {
+                    // Not fatal: the old file is left untouched and is still readable
+                    error!("Failed to write migrated bookmarks: {}", err);
+                }
             }
         }
         info!("Bookmarks client initialized");
@@ -189,50 +210,94 @@ impl BookmarksClient {
     pub fn get_bookmark(&self, key: &str) -> Option<FileTransferParams> {
         debug!("Getting bookmark {}", key);
         let mut entry: Bookmark = self.hosts.bookmarks.get(key).cloned()?;
-        // Decrypt password first
-        if let Some(pwd) = entry.password.as_mut() {
-            match self.decrypt_str(pwd.as_str()) {
-                Ok(decrypted_pwd) => {
-                    *pwd = decrypted_pwd;
-                }
-                Err(err) => {
-                    error!("Failed to decrypt `password` for bookmark {}: {}", key, err);
-                }
-            }
-        }
-        // Decrypt AWS-S3 params
+        // Decrypt secrets; a secret which can't be decrypted is dropped (the user will be
+        // asked for it), so that the encrypted value is never used as a credential
+        entry.password = self.decrypt_secret(key, "password", entry.password.take());
         if let Some(s3) = entry.s3.as_mut() {
-            // Access key
-            if let Some(access_key) = s3.access_key.as_mut() {
-                match self.decrypt_str(access_key.as_str()) {
-                    Ok(plain) => {
-                        *access_key = plain;
-                    }
-                    Err(err) => {
-                        error!(
-                            "Failed to decrypt `access_key` for bookmark {}: {}",
-                            key, err
-                        );
-                    }
-                }
-            }
-            // Secret access key
-            if let Some(secret_access_key) = s3.secret_access_key.as_mut() {
-                match self.decrypt_str(secret_access_key.as_str()) {
-                    Ok(plain) => {
-                        *secret_access_key = plain;
-                    }
-                    Err(err) => {
-                        error!(
-                            "Failed to decrypt `secret_access_key` for bookmark {}: {}",
-                            key, err
-                        );
-                    }
-                }
-            }
+            s3.access_key = self.decrypt_secret(key, "access_key", s3.access_key.take());
+            s3.secret_access_key =
+                self.decrypt_secret(key, "secret_access_key", s3.secret_access_key.take());
         }
         // Then convert into
         Some(FileTransferParams::from(entry))
+    }
+
+    /// Decrypt the secret `field` of the bookmark `name`.
+    /// Returns `None` if there is no secret or it can't be decrypted.
+    fn decrypt_secret(&self, name: &str, field: &str, secret: Option<String>) -> Option<String> {
+        let secret = secret?;
+        match self.decrypt_str(secret.as_str()) {
+            Ok(plain) => Some(plain),
+            Err(_) => {
+                // NOTE: never log the encrypted value
+                error!(
+                    "Failed to decrypt `{}` for bookmark {}: wrong key or corrupted data; the secret will be ignored",
+                    field, name
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns whether the key used to encrypt the secrets is stored in a file
+    /// (with owner-only permissions) instead of the OS keyring
+    pub fn key_stored_in_file(&self) -> bool {
+        self.key_in_file
+    }
+
+    /// Returns whether the bookmark `name` has saved secrets (password or keys)
+    pub fn bookmark_has_secrets(&self, name: &str) -> bool {
+        self.hosts.bookmarks.get(name).is_some_and(|b| {
+            b.password.is_some()
+                || b.s3
+                    .as_ref()
+                    .is_some_and(|s3| s3.access_key.is_some() || s3.secret_access_key.is_some())
+        })
+    }
+
+    /// Re-encrypt with the current format every secret stored with a legacy format.
+    /// Secrets which can't be decrypted are left untouched.
+    /// Returns whether any secret has been changed.
+    fn migrate_legacy_secrets(&mut self) -> bool {
+        let key = self.key.clone();
+        let mut changed = false;
+        let mut migrate = |name: &str, field: &str, secret: &mut Option<String>| {
+            let Some(value) = secret.as_mut() else {
+                return;
+            };
+            match crypto::decrypt(key.as_str(), value.as_str()) {
+                Ok((plain, format)) if format.is_legacy() => {
+                    match crypto::encrypt(key.as_str(), plain.as_str()) {
+                        Ok(encrypted) => {
+                            debug!("Re-encrypted `{}` for bookmark {}", field, name);
+                            *value = encrypted;
+                            changed = true;
+                        }
+                        Err(err) => {
+                            error!("Failed to re-encrypt `{}` for {}: {}", field, name, err)
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => warn!(
+                    "Could not decrypt `{}` for bookmark {}; leaving it unchanged",
+                    field, name
+                ),
+            }
+        };
+        for (name, bookmark) in self
+            .hosts
+            .bookmarks
+            .iter_mut()
+            .chain(self.hosts.recents.iter_mut())
+        {
+            migrate(name, "password", &mut bookmark.password);
+            if let Some(s3) = bookmark.s3.as_mut() {
+                migrate(name, "access_key", &mut s3.access_key);
+                migrate(name, "secret_access_key", &mut s3.secret_access_key);
+            }
+        }
+        changed
     }
 
     /// Add a new recent to bookmarks
@@ -331,16 +396,25 @@ impl BookmarksClient {
 
     /// Write bookmarks to file
     pub fn write_bookmarks(&self) -> Result<(), SerializerError> {
-        // Open file
         debug!("Writing bookmarks");
-        match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(self.bookmarks_file.as_path())
-        {
-            Ok(writer) => serialize(&self.hosts, Box::new(writer)),
-            Err(err) => {
+        // Write to a private temporary file and rename it over the bookmarks file,
+        // so that bookmarks are never lost if writing fails halfway
+        let mut ser_err: Option<SerializerError> = None;
+        let res = fs_secure::write_private_file_atomic(self.bookmarks_file.as_path(), |file| {
+            let writer = file.try_clone()?;
+            serialize(&self.hosts, Box::new(writer)).map_err(|err| {
+                let io_err = std::io::Error::other(err.to_string());
+                ser_err = Some(err);
+                io_err
+            })
+        });
+        match (res, ser_err) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(err)) => {
+                error!("Failed to serialize bookmarks: {}", err);
+                Err(err)
+            }
+            (Err(err), None) => {
                 error!("Failed to write bookmarks: {}", err);
                 Err(SerializerError::new_ex(
                     SerializerErrorKind::Io,
@@ -403,17 +477,17 @@ impl BookmarksClient {
         Ok(bookmark)
     }
 
-    /// Encrypt provided string using AES-128. Encrypted buffer is then converted to BASE64
+    /// Encrypt provided string with the current format (see [`crypto::encrypt`])
     fn encrypt_str(&self, txt: &str) -> Result<String, SerializerError> {
-        crypto::aes128_b64_crypt(self.key.as_str(), txt).map_err(|err| {
+        crypto::encrypt(self.key.as_str(), txt).map_err(|err| {
             SerializerError::new_ex(SerializerErrorKind::Serialization, err.to_string())
         })
     }
 
-    /// Decrypt provided string using AES-128
+    /// Decrypt provided string (any supported format, see [`crypto::decrypt`])
     fn decrypt_str(&self, secret: &str) -> Result<String, SerializerError> {
-        match crypto::aes128_b64_decrypt(self.key.as_str(), secret) {
-            Ok(txt) => Ok(txt),
+        match crypto::decrypt(self.key.as_str(), secret) {
+            Ok((txt, _)) => Ok(txt),
             Err(err) => Err(SerializerError::new_ex(
                 SerializerErrorKind::Syntax,
                 err.to_string(),
@@ -972,7 +1046,8 @@ mod tests {
         assert_eq!(bookmark.1, 22);
         assert_eq!(bookmark.2, FileTransferProtocol::Sftp);
         assert_eq!(bookmark.3, String::from("pi"));
-        assert_eq!(bookmark.4.as_deref(), Some("not-valid-base64"));
+        // The encrypted value must never be used as password
+        assert_eq!(bookmark.4, None);
     }
 
     #[test]
@@ -996,8 +1071,197 @@ mod tests {
         assert_eq!(bookmark.protocol, FileTransferProtocol::AwsS3);
         assert_eq!(params.bucket_name.as_str(), "omar");
         assert_eq!(params.region.as_deref(), Some("eu-west-1"));
-        assert_eq!(params.access_key.as_deref(), Some("bad-access-key"));
-        assert_eq!(params.secret_access_key.as_deref(), Some("bad-secret-key"));
+        assert_eq!(params.access_key, None);
+        assert_eq!(params.secret_access_key, None);
+    }
+
+    #[test]
+    fn should_drop_password_encrypted_with_another_key() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let mut client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        let mut bookmark = Bookmark::from(make_generic_ftparams(
+            FileTransferProtocol::Sftp,
+            "192.168.1.31",
+            22,
+            "pi",
+            None,
+        ));
+        bookmark.password = Some(crypto::encrypt("another-key", "mypassword").unwrap());
+        client
+            .hosts
+            .bookmarks
+            .insert(String::from("raspberry"), bookmark);
+        let bookmark = ftparams_to_tup(client.get_bookmark("raspberry").unwrap());
+        assert_eq!(bookmark.4, None);
+    }
+
+    #[test]
+    fn should_save_new_secrets_with_v2_format() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let mut client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        client
+            .add_bookmark("my-bucket", make_s3_ftparams(), true)
+            .unwrap();
+        let stored = client.hosts.bookmarks.get("my-bucket").unwrap();
+        let s3 = stored.s3.as_ref().unwrap();
+        assert!(s3.access_key.as_deref().unwrap().starts_with("v2:"));
+        assert!(s3.secret_access_key.as_deref().unwrap().starts_with("v2:"));
+        assert!(client.bookmark_has_secrets("my-bucket"));
+        client
+            .add_bookmark("no-secrets", make_s3_ftparams(), false)
+            .unwrap();
+        assert!(!client.bookmark_has_secrets("no-secrets"));
+        assert!(!client.bookmark_has_secrets("missing"));
+    }
+
+    #[test]
+    fn should_migrate_legacy_secrets_to_v2() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        // Create the client to generate the key, then write a bookmarks file as created by
+        // older versions of termscp: CBC (magic-crypt) and AES-128-GCM secrets
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        let key = client.key.clone();
+        drop(client);
+        let legacy_cbc = encrypt_legacy_cbc(&key, "mypassword");
+        let legacy_gcm = crypto::test_utils::encrypt_legacy_gcm(&key, "pluto");
+        let legacy_gcm_access = crypto::test_utils::encrypt_legacy_gcm(&key, "pippo");
+        let undecryptable = crypto::encrypt("another-key", "lost").unwrap();
+        let legacy_file = format!(
+            r#"[bookmarks.raspberry]
+address = "192.168.1.31"
+port = 22
+protocol = "SFTP"
+username = "pi"
+password = "{legacy_cbc}"
+
+[bookmarks.broken]
+address = "192.168.1.32"
+port = 22
+protocol = "SFTP"
+username = "pi"
+password = "{undecryptable}"
+
+[bookmarks.my-bucket]
+protocol = "S3"
+
+[bookmarks.my-bucket.s3]
+bucket = "omar"
+region = "eu-west-1"
+access_key = "{legacy_gcm_access}"
+secret_access_key = "{legacy_gcm}"
+
+[recents]
+"#
+        );
+        std::fs::write(&cfg_path, legacy_file).unwrap();
+
+        // Load: secrets are re-encrypted with v2 and the file is rewritten
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        assert_eq!(client.key, key);
+        let content = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!content.contains(&legacy_cbc));
+        assert!(!content.contains(&legacy_gcm));
+        assert!(!content.contains(&legacy_gcm_access));
+        // Secrets which can't be decrypted are kept as they are
+        assert!(content.contains(&undecryptable));
+        let stored = client.hosts.bookmarks.get("raspberry").unwrap();
+        assert!(stored.password.as_deref().unwrap().starts_with("v2:"));
+
+        // Reload: no data lost
+        let client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        assert_eq!(client.iter_bookmarks().count(), 3);
+        let raspberry = ftparams_to_tup(client.get_bookmark("raspberry").unwrap());
+        assert_eq!(raspberry.0, "192.168.1.31");
+        assert_eq!(raspberry.3, "pi");
+        assert_eq!(raspberry.4.as_deref(), Some("mypassword"));
+        let bucket = client.get_bookmark("my-bucket").unwrap();
+        let s3 = bucket.params.s3_params().unwrap();
+        assert_eq!(s3.bucket_name, "omar");
+        assert_eq!(s3.access_key.as_deref(), Some("pippo"));
+        assert_eq!(s3.secret_access_key.as_deref(), Some("pluto"));
+        let broken = ftparams_to_tup(client.get_bookmark("broken").unwrap());
+        assert_eq!(broken.0, "192.168.1.32");
+        assert_eq!(broken.4, None);
+    }
+
+    #[test]
+    fn should_not_rewrite_bookmarks_without_legacy_secrets() {
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let mut client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        client
+            .add_bookmark(
+                "raspberry",
+                make_generic_ftparams(
+                    FileTransferProtocol::Sftp,
+                    "192.168.1.31",
+                    22,
+                    "pi",
+                    Some("mypassword"),
+                ),
+                true,
+            )
+            .unwrap();
+        client.write_bookmarks().unwrap();
+        let mut client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, true).unwrap();
+        assert!(!client.migrate_legacy_secrets());
+    }
+
+    #[test]
+    #[cfg(posix)]
+    fn should_store_bookmarks_and_key_with_private_permissions_without_keyring() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let tmp_dir: tempfile::TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        // Old bookmarks file created with umask 022
+        std::fs::write(&cfg_path, "[bookmarks]\n\n[recents]\n").unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut client =
+            BookmarksClient::new(cfg_path.as_path(), key_path.as_path(), 16, false).unwrap();
+        assert!(client.key_stored_in_file());
+        client
+            .add_bookmark(
+                "raspberry",
+                make_generic_ftparams(
+                    FileTransferProtocol::Sftp,
+                    "192.168.1.31",
+                    22,
+                    "pi",
+                    Some("mypassword"),
+                ),
+                true,
+            )
+            .unwrap();
+        client.write_bookmarks().unwrap();
+        assert_eq!(mode_of(&cfg_path) & 0o077, 0);
+        let key_file = key_path.join(format!(".{FILE_KEY_ID}.key"));
+        assert_eq!(mode_of(&key_file) & 0o077, 0);
+    }
+
+    /// Encrypt like `magic-crypt` v4 did (AES-128-CBC, MD5 key, zero IV)
+    fn encrypt_legacy_cbc(key: &str, input: &str) -> String {
+        use aes::cipher::block_padding::Pkcs7;
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit};
+        use base64::Engine;
+        use md5::{Digest, Md5};
+
+        let key: [u8; 16] = Md5::digest(key.as_bytes()).into();
+        let enc = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &[0u8; 16].into());
+        base64::engine::general_purpose::STANDARD
+            .encode(enc.encrypt_padded_vec::<Pkcs7>(input.as_bytes()))
     }
 
     /// Get paths for configuration and key for bookmarks

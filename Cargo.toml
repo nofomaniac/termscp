@@ -47,6 +47,7 @@ cbc = { version = "0.2", features = ["alloc"] }
 content_inspector = "0.2"
 dirs = "7"
 edit = "0.1"
+hkdf = "0.13"
 jiff = "1"
 keyring-core = "1"
 lazy-regex = "3"
@@ -70,6 +71,7 @@ self_update = { version = "1", default-features = false, features = ["archive-ta
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 shellexpand = "3"
 simplelog = "0.12"
 ssh2-config = "0.9"
