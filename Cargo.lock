@@ -6084,6 +6084,7 @@ dependencies = [
  "typed-path",
  "unicode-width",
  "uzers",
+ "which",
  "whoami",
  "wildmatch",
  "windows-native-keyring-store",

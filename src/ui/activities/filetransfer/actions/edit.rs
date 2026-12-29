@@ -13,6 +13,7 @@ use tuirealm::terminal::TerminalAdapter;
 
 use super::super::ui_result;
 use super::{FileTransferActivity, LogLevel, SelectedFile, TransferPayload};
+use crate::utils::editor;
 
 impl FileTransferActivity {
     pub(crate) fn action_edit_local_file(&mut self) {
@@ -192,16 +193,8 @@ impl FileTransferActivity {
         // Get current file modification time
         let prev_mtime = self.get_localhost_mtime(path)?;
         // Open editor
-        match edit::edit_file(path) {
-            Ok(_) => self.log(
-                LogLevel::Info,
-                format!(
-                    "Changes performed through editor saved to \"{}\"!",
-                    path.display()
-                ),
-            ),
-            Err(err) => return Err(format!("Could not open editor: {err}")),
-        }
+        let editor = self.config().get_text_editor();
+        let result = editor::edit_file(&editor, path);
         if let Some(ctx) = self.context.as_mut() {
             // Enter alternate mode
             if let Err(err) = ctx.terminal().enter_alternate_screen() {
@@ -217,6 +210,16 @@ impl FileTransferActivity {
             }
             // Unlock ports
             ui_result(self.app.unlock_ports());
+        }
+        match result {
+            Ok(()) => self.log(
+                LogLevel::Info,
+                format!(
+                    "Changes performed through editor saved to \"{}\"!",
+                    path.display()
+                ),
+            ),
+            Err(err) => return Err(format!("Could not open editor: {err}")),
         }
         let after_mtime = self.get_localhost_mtime(path)?;
 

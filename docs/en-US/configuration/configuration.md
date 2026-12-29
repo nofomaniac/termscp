@@ -19,7 +19,10 @@ The following parameters can be configured:
 - **Text Editor**: the text editor to use. By default termscp finds the default
   editor for you; with this option you can force an editor to be used (e.g.
   `vim`). GUI editors are also supported, unless they detach (`nohup`) from the
-  parent process.
+  parent process; pass the option that makes them wait (e.g. `code --wait`).
+  Arguments are separated by spaces; quote a path that contains spaces and is
+  followed by arguments (e.g. `"C:\Program Files\Editor\editor.exe" -w`). If the
+  editor is empty or cannot be found, termscp uses `$VISUAL` or `$EDITOR`.
 - **Default Protocol**: the default value for the file transfer protocol to be
   used in termscp. It applies to the login page and to the address CLI argument.
 - **Show Hidden Files**: whether hidden files are displayed by default. You can

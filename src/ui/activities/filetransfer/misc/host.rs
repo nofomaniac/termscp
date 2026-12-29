@@ -1,4 +1,3 @@
-use std::env;
 use std::path::{Path, PathBuf};
 
 use super::super::{ConfigClient, FileTransferActivity};
@@ -24,13 +23,6 @@ impl FileTransferActivity {
                 None => ConfigClient::degraded(),
             },
             Err(_) => ConfigClient::degraded(),
-        }
-    }
-
-    /// Set text editor to use
-    pub(in crate::ui::activities::filetransfer) fn setup_text_editor(&self) {
-        unsafe {
-            env::set_var("EDITOR", self.config().get_text_editor());
         }
     }
 

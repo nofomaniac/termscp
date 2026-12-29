@@ -4,8 +4,6 @@
 //! work on termscp configuration
 
 // Locals
-use std::env;
-
 use tuirealm::ratatui::style::Color;
 use tuirealm::state::{State, StateValue};
 use tuirealm::terminal::TerminalAdapter;
@@ -13,6 +11,7 @@ use tuirealm::terminal::TerminalAdapter;
 use super::{Id, IdSsh, IdTheme, SetupActivity, ViewLayout};
 // Ext
 use crate::config::themes::Theme;
+use crate::utils::editor;
 
 impl SetupActivity {
     /// On `ESC`, if there are changes in the configuration, the quit dialog
@@ -122,10 +121,7 @@ impl SetupActivity {
             Ok(State::Single(StateValue::String(user))) => user,
             _ => String::new(),
         };
-        // Prepare text editor
-        unsafe {
-            env::set_var("EDITOR", self.config().get_text_editor());
-        }
+        let editor = self.config().get_text_editor();
         let placeholder: String = format!("# Type private SSH key for {username}@{host}\n");
         // Put input mode back to normal
         if let Err(err) = self.context_mut().terminal().disable_raw_mode() {
@@ -140,7 +136,7 @@ impl SetupActivity {
             error!("Failed to lock ports: {err}");
         }
         // Write key to file
-        let res = match edit::edit(placeholder.as_bytes()) {
+        let res = match editor::edit_text(&editor, &placeholder) {
             Ok(rsa_key) => {
                 // Remove placeholder from `rsa_key`
                 let rsa_key: String = rsa_key.as_str().replace(placeholder.as_str(), "");
