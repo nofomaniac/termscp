@@ -819,6 +819,7 @@ username = "omar"
             password: Some(String::from("bookmark-password-value")),
             remote_path: Some(PathBuf::from("/tmp")),
             local_path: None,
+            accept_invalid_certs: false,
             kube: Some(KubeParams {
                 namespace: Some(String::from("my-namespace")),
                 cluster_url: Some(String::from("https://a:kube-secret@k8s.example.com")),
