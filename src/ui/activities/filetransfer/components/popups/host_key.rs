@@ -17,7 +17,7 @@ use crate::ui::activities::filetransfer::{Msg, UiMsg};
 
 /// Lines describing an unknown host key.
 pub fn host_key_info_lines(unknown: &UnknownHostKey) -> Vec<String> {
-    let mut lines = vec![
+    vec![
         format!(
             "The authenticity of {}host {} can't be established.",
             if unknown.jump_host { "jump " } else { "" },
@@ -27,26 +27,12 @@ pub fn host_key_info_lines(unknown: &UnknownHostKey) -> Vec<String> {
             "{} key fingerprint is {}",
             unknown.algorithm, unknown.fingerprint
         ),
-    ];
-    if !unknown.other_keys.is_empty() {
-        lines.push(String::from(
-            "WARNING: this host is already known with a different key type:",
-        ));
-        lines.extend(
-            unknown
-                .other_keys
-                .iter()
-                .map(|key| format!("  {} {} ({})", key.algorithm, key.fingerprint, key.location)),
-        );
-    }
-    lines.push(String::from(
-        "Verify the fingerprint with the server administrator before trusting it.",
-    ));
-    lines.push(format!(
-        "If trusted, the key is saved to {}",
-        unknown.file().display()
-    ));
-    lines
+        String::from("Verify the fingerprint with the server administrator before trusting it."),
+        format!(
+            "If trusted, the key is saved to {}",
+            unknown.file().display()
+        ),
+    ]
 }
 
 /// Information about the unknown host key.

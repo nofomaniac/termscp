@@ -33,10 +33,14 @@
     0600; only this file is ever written);
   - supports hashed hosts, `[host]:port`, wildcards and negations, `@revoked`
     and `@cert-authority`;
-  - known host with matching key: accepted; changed key or revoked key:
-    always refused, with old/new SHA256 fingerprints and the file/line to
-    remove; unknown host: depends on `StrictHostKeyChecking` (`ask` default,
-    `yes`, `accept-new`, `no`).
+  - known host with matching key: accepted; changed key, key of another type
+    than the recorded ones, or revoked key: always refused, whatever
+    `StrictHostKeyChecking` is, with old/new SHA256 fingerprints and the
+    file/line to remove; unknown host (no key at all recorded): depends on
+    `StrictHostKeyChecking` (`ask` default, `yes`, `accept-new`, `no`);
+  - `UserKnownHostsFile none` (or `/dev/null`): termscp's own file is neither
+    read nor written for the host (the user doesn't want keys remembered);
+  - global known hosts on Windows: `%ProgramData%\ssh\ssh_known_hosts`.
 - UI: an unknown host stops the connection and shows a popup with the key type
   and SHA256 fingerprint ("Trust and connect" / "Disconnect", default
   Disconnect). When trusted, the key is stored in termscp's `known_hosts` and
@@ -63,10 +67,15 @@
 - The SSH agent can be restricted to one key only (`SshAgentIdentity::Pubkey`);
   the same restriction applies to ProxyJump hosts, which may need a different
   key. If several `IdentityFile` entries exist, the first one is used.
-- A host known only with keys of another type is treated as unknown: the
-  popup lists the other known keys as a warning; `accept-new` does not store
-  the key automatically in this case. termscp does not reorder the negotiated
-  host key algorithms to prefer the known key type as OpenSSH does.
+- termscp does not restrict or reorder the negotiated host key algorithms to
+  prefer the recorded key types as OpenSSH does. A host known only with keys of
+  another type is refused like a changed key, so a legitimate server which
+  negotiates another key type (e.g. ed25519 while only rsa is recorded) fails
+  to connect. The error message explains it; the user can add the key of that
+  type after verifying its fingerprint (e.g. `ssh-keyscan -p PORT HOST >>
+  ~/.ssh/known_hosts`, then compare with `ssh-keygen -lf`). Documented in
+  `host-keys.md`. A follow-up could let remotefs-ssh take preferred host key
+  algorithms per host.
 - Host certificates: accepted when signed by a `@cert-authority` for the host,
   of type host, with the host name among the principals and within the
   validity period. Certificates signed by an unknown CA are checked as plain
@@ -78,6 +87,11 @@
   paths with other tokens are ignored.
 - Pinning an FTPS certificate fingerprint (instead of disabling validation) is
   not implemented.
+- `accept_invalid_certs` can't be set from the command line
+  (`termscp ftps://...` always validates certificates); use the connection form
+  or a bookmark. Like the other connection parameters, the flag is also saved in
+  the recent connections (recents), so reconnecting from the recents list keeps
+  it.
 
 ## How to test
 

@@ -7,8 +7,10 @@
 //! 1. the user known hosts files (`UserKnownHostsFile` from the SSH configuration, by default
 //!    `~/.ssh/known_hosts` and `~/.ssh/known_hosts2`);
 //! 2. the global known hosts files (`GlobalKnownHostsFile`, by default
-//!    `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2` on Unix);
-//! 3. termscp's own `known_hosts` file, in the termscp configuration directory.
+//!    `/etc/ssh/ssh_known_hosts` and `/etc/ssh/ssh_known_hosts2` on Unix,
+//!    `%ProgramData%\ssh\ssh_known_hosts` on Windows);
+//! 3. termscp's own `known_hosts` file, in the termscp configuration directory, unless
+//!    `UserKnownHostsFile` is `none` (or `/dev/null`): then host keys are not remembered.
 //!
 //! The OpenSSH files are only read; keys accepted by the user in termscp are written to
 //! termscp's file only.
@@ -16,8 +18,9 @@
 //! Decisions:
 //!
 //! - known host, matching key: accept;
-//! - known host, different key of the same type (or a revoked key): reject, without any way to
-//!   bypass the check from the UI;
+//! - known host, different key (of the same type or, when only keys of other types are
+//!   recorded, of another type) or a revoked key: reject whatever `StrictHostKeyChecking` is,
+//!   without any way to bypass the check from the UI;
 //! - unknown host: depends on `StrictHostKeyChecking` from the SSH configuration: `yes` rejects,
 //!   `no` accepts (with a warning in the log), `accept-new` accepts and stores the key, `ask` (the
 //!   default) rejects the connection and leaves an [`UnknownHostKey`] in the [`HostKeyPrompt`], so
@@ -412,8 +415,6 @@ pub struct UnknownHostKey {
     pub algorithm: String,
     /// SHA256 fingerprint of the key, e.g. `SHA256:...`.
     pub fingerprint: String,
-    /// Keys of other types recorded for the same host.
-    pub other_keys: Vec<KnownKey>,
     key: PublicKey,
     file: PathBuf,
 }
@@ -466,7 +467,10 @@ impl HostKeyPrompt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostPolicy {
     strict: StrictHostKeyChecking,
+    /// Known hosts files to read
     files: Vec<PathBuf>,
+    /// termscp's known hosts file, if keys can be remembered for the host
+    termscp_file: Option<PathBuf>,
 }
 
 /// [`HostKeyVerifier`] checking host keys against the known hosts files.
@@ -522,30 +526,42 @@ impl KnownHostsVerifier {
                 &fingerprint,
                 &known,
             )),
-            HostKeyStatus::Unknown { other_keys } => {
-                self.decide_unknown(target, policy.strict, presented, other_keys)
+            // The host is known, but with keys of other types only: this is treated like a
+            // changed key, whatever the policy, so that it can't be used to bypass the check.
+            HostKeyStatus::Unknown { other_keys } if !other_keys.is_empty() => {
+                HostKeyDecision::Reject(key_type_mismatch_message(
+                    &name,
+                    &algorithm,
+                    &fingerprint,
+                    &other_keys,
+                    target,
+                ))
+            }
+            HostKeyStatus::Unknown { .. } => {
+                self.decide_unknown(target, policy.strict, policy.termscp_file, presented)
             }
         }
     }
 
+    /// Decide for a host without any recorded key.
     fn decide_unknown(
         &self,
         target: &HostKeyTarget<'_>,
         strict: StrictHostKeyChecking,
+        termscp_file: Option<PathBuf>,
         key: PublicKey,
-        other_keys: Vec<KnownKey>,
     ) -> HostKeyDecision {
         let name = host_port(target.host, target.port);
         let algorithm = key.algorithm().as_str().to_string();
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        match (strict, self.termscp_file.as_ref()) {
+        match (strict, termscp_file.as_ref()) {
             (StrictHostKeyChecking::No, _) => {
                 warn!(
                     "Accepting unknown {algorithm} host key {fingerprint} of {name}: StrictHostKeyChecking is disabled"
                 );
                 HostKeyDecision::Accept
             }
-            (StrictHostKeyChecking::AcceptNew, Some(file)) if other_keys.is_empty() => {
+            (StrictHostKeyChecking::AcceptNew, Some(file)) => {
                 match learn_host_key(file, target.host, target.port, &key) {
                     Ok(()) => info!(
                         "Added {algorithm} host key {fingerprint} of {name} to {}",
@@ -562,7 +578,8 @@ impl KnownHostsVerifier {
                 "no host key is known for {name} and StrictHostKeyChecking is enabled ({algorithm} key fingerprint is {fingerprint})"
             )),
             (_, None) => HostKeyDecision::Reject(format!(
-                "no host key is known for {name} ({algorithm} key fingerprint is {fingerprint}) and termscp has no configuration directory to store it"
+                "no host key is known for {name} ({algorithm} key fingerprint is {fingerprint}) and termscp can't store it \
+                 (UserKnownHostsFile is disabled or termscp has no configuration directory)"
             )),
             (_, Some(file)) => {
                 self.prompt.set(UnknownHostKey {
@@ -571,7 +588,6 @@ impl KnownHostsVerifier {
                     jump_host: target.jump_host,
                     algorithm: algorithm.clone(),
                     fingerprint: fingerprint.clone(),
-                    other_keys,
                     key,
                     file: file.clone(),
                 });
@@ -603,7 +619,13 @@ impl KnownHostsVerifier {
                     .and_then(|arg| StrictHostKeyChecking::parse(arg))
             })
             .unwrap_or_default();
-        let user_files = match option("userknownhostsfile") {
+        let user_files_option = option("userknownhostsfile");
+        // `UserKnownHostsFile none` (or /dev/null) means that the user doesn't want host keys
+        // to be remembered: termscp's own file is then neither read nor written.
+        let remember_keys = !user_files_option
+            .as_deref()
+            .is_some_and(user_known_hosts_disabled);
+        let user_files = match user_files_option {
             Some(args) => self.expand_files(&args, target),
             None => self
                 .home
@@ -620,10 +642,15 @@ impl KnownHostsVerifier {
             Some(args) => self.expand_files(&args, target),
             None => default_global_files(),
         };
+        let termscp_file = self.termscp_file.clone().filter(|_| remember_keys);
         let mut files = user_files;
         files.extend(global_files);
-        files.extend(self.termscp_file.clone());
-        HostPolicy { strict, files }
+        files.extend(termscp_file.clone());
+        HostPolicy {
+            strict,
+            files,
+            termscp_file,
+        }
     }
 
     /// Expand the arguments of `UserKnownHostsFile` / `GlobalKnownHostsFile`.
@@ -676,6 +703,46 @@ fn changed_key_message(
     )
 }
 
+/// Message for a host known only with keys of other types than the presented one.
+fn key_type_mismatch_message(
+    name: &str,
+    algorithm: &str,
+    fingerprint: &str,
+    known: &[KnownKey],
+    target: &HostKeyTarget<'_>,
+) -> String {
+    let recorded = known
+        .iter()
+        .map(|key| format!("{} {} in {}", key.algorithm, key.fingerprint, key.location))
+        .collect::<Vec<String>>()
+        .join("; ");
+    format!(
+        "WARNING: the server {name} presented a {algorithm} host key ({fingerprint}), but only keys of other \
+         types are recorded for this host: {recorded}. Someone could be intercepting the connection \
+         (man-in-the-middle attack), or the server negotiated a host key type which is not recorded. \
+         The connection was aborted. If you trust the server, verify the {algorithm} fingerprint with \
+         the server administrator, then add the key to your known_hosts (for example with \
+         `ssh-keyscan -p {port} {host}`) and connect again.",
+        port = target.port,
+        host = target.host,
+    )
+}
+
+/// Whether the arguments of `UserKnownHostsFile` disable the user known hosts files.
+fn user_known_hosts_disabled(args: &[String]) -> bool {
+    let mut paths = args
+        .iter()
+        .flat_map(|arg| arg.split_whitespace())
+        .peekable();
+    paths.peek().is_some()
+        && paths.all(|path| {
+            let path = path.trim_matches('"');
+            path.eq_ignore_ascii_case("none")
+                || path == "/dev/null"
+                || path.eq_ignore_ascii_case("nul")
+        })
+}
+
 #[cfg(unix)]
 fn default_global_files() -> Vec<PathBuf> {
     vec![
@@ -684,7 +751,18 @@ fn default_global_files() -> Vec<PathBuf> {
     ]
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn default_global_files() -> Vec<PathBuf> {
+    // OpenSSH for Windows: %ProgramData%\ssh\ssh_known_hosts
+    std::env::var_os("PROGRAMDATA")
+        .map(|dir| {
+            let dir = PathBuf::from(dir).join("ssh");
+            vec![dir.join("ssh_known_hosts"), dir.join("ssh_known_hosts2")]
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn default_global_files() -> Vec<PathBuf> {
     Vec::new()
 }
@@ -727,7 +805,13 @@ fn expand_path(raw: &str, home: Option<&Path>, target: &HostKeyTarget<'_>) -> Op
 /// Parse the SSH configuration keeping the options unsupported by `ssh2-config`.
 fn parse_ssh_config(path: &Path) -> Option<SshConfig> {
     let file = File::open(path)
-        .map_err(|err| warn!("Could not open SSH configuration {}: {err}", path.display()))
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                debug!("SSH configuration {} not found", path.display());
+            } else {
+                warn!("Could not open SSH configuration {}: {err}", path.display());
+            }
+        })
         .ok()?;
     SshConfig::default()
         .parse(
@@ -879,7 +963,6 @@ naDIaGKSzucimOcLsnahAAAADXJlbW90ZWZzLXRlc3Q=
         assert_eq!(unknown.algorithm, "ssh-ed25519");
         assert_eq!(unknown.fingerprint, fingerprint(ED25519_A));
         assert!(unknown.fingerprint.starts_with("SHA256:"));
-        assert!(unknown.other_keys.is_empty());
         assert!(!unknown.jump_host);
         assert_eq!(unknown.address(), "example.com");
     }
@@ -1095,17 +1178,108 @@ naDIaGKSzucimOcLsnahAAAADXJlbW90ZWZzLXRlc3Q=
     }
 
     #[test]
-    fn should_report_other_known_key_types() {
+    fn should_reject_key_of_another_type_whatever_the_policy() {
+        for policy in [
+            None,
+            Some("ask"),
+            Some("yes"),
+            Some("no"),
+            Some("accept-new"),
+        ] {
+            let fixture = Fixture::new();
+            let config = policy
+                .map(|policy| format!("Host example.com\n    StrictHostKeyChecking {policy}\n"));
+            let verifier = fixture.verifier(
+                &format!("# rsa key\nexample.com {RSA}\n"),
+                config.as_deref(),
+            );
+            let HostKeyDecision::Reject(reason) =
+                verifier.verify(&target("example.com", 22), &key(ED25519_A))
+            else {
+                panic!("a key of another type must be rejected ({policy:?})");
+            };
+            assert!(reason.contains("only keys of other types"), "{reason}");
+            assert!(reason.contains("ssh-ed25519"), "{reason}");
+            assert!(reason.contains(&fingerprint(ED25519_A)), "{reason}");
+            assert!(reason.contains(&fingerprint(RSA)), "{reason}");
+            assert!(reason.contains("line 2"), "{reason}");
+            assert!(reason.contains("ssh-keyscan -p 22 example.com"), "{reason}");
+            // no way to trust it from the UI, nothing stored
+            assert!(fixture.prompt.take().is_none(), "{policy:?}");
+            assert!(!fixture.termscp_file.exists(), "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn should_reject_changed_key_with_strict_host_key_checking_no_and_accept_new() {
+        for policy in ["no", "accept-new"] {
+            let fixture = Fixture::new();
+            let verifier = fixture.verifier(
+                &format!("example.com {ED25519_B}\n"),
+                Some(&format!(
+                    "Host example.com\n    StrictHostKeyChecking {policy}\n"
+                )),
+            );
+            assert!(matches!(
+                verifier.verify(&target("example.com", 22), &key(ED25519_A)),
+                HostKeyDecision::Reject(reason) if reason.contains("has changed")
+            ));
+            assert!(fixture.prompt.take().is_none());
+            assert!(!fixture.termscp_file.exists());
+        }
+    }
+
+    #[test]
+    fn should_not_remember_keys_when_user_known_hosts_file_is_none() {
+        for value in ["none", "/dev/null"] {
+            let fixture = Fixture::new();
+            // a key previously trusted in termscp's file is ignored
+            learn_host_key(
+                &fixture.termscp_file,
+                "example.com",
+                22,
+                &PublicKey::from_openssh(ED25519_A).unwrap(),
+            )
+            .unwrap();
+            let verifier = fixture.verifier(
+                "",
+                Some(&format!(
+                    "Host example.com\n    UserKnownHostsFile {value}\n"
+                )),
+            );
+            assert!(matches!(
+                verifier.verify(&target("example.com", 22), &key(ED25519_A)),
+                HostKeyDecision::Reject(reason) if reason.contains("can't store it")
+            ));
+            assert!(fixture.prompt.take().is_none());
+        }
+        // with StrictHostKeyChecking no, the host is accepted and nothing is stored
         let fixture = Fixture::new();
-        let verifier = fixture.verifier(&format!("example.com {RSA}\n"), None);
-        assert!(matches!(
+        let verifier = fixture.verifier(
+            "",
+            Some(
+                "Host example.com\n    UserKnownHostsFile /dev/null\n    StrictHostKeyChecking no\n",
+            ),
+        );
+        assert_eq!(
             verifier.verify(&target("example.com", 22), &key(ED25519_A)),
-            HostKeyDecision::Reject(_)
-        ));
-        let unknown = fixture.prompt.take().unwrap();
-        assert_eq!(unknown.other_keys.len(), 1);
-        assert_eq!(unknown.other_keys[0].algorithm, "ssh-rsa");
-        assert_eq!(unknown.other_keys[0].location.line, 1);
+            HostKeyDecision::Accept
+        );
+        assert!(!fixture.termscp_file.exists());
+    }
+
+    #[test]
+    fn should_detect_disabled_user_known_hosts_files() {
+        let args = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(user_known_hosts_disabled(&args(&["none"])));
+        assert!(user_known_hosts_disabled(&args(&["/dev/null"])));
+        assert!(user_known_hosts_disabled(&args(&["NUL"])));
+        assert!(!user_known_hosts_disabled(&args(&["~/.ssh/known_hosts"])));
+        assert!(!user_known_hosts_disabled(&args(&[
+            "/dev/null",
+            "~/.ssh/kh"
+        ])));
+        assert!(!user_known_hosts_disabled(&args(&[])));
     }
 
     #[test]
@@ -1156,7 +1330,7 @@ naDIaGKSzucimOcLsnahAAAADXJlbW90ZWZzLXRlc3Q=
         // without termscp file the unknown key cannot be trusted from the UI
         assert!(matches!(
             verifier.verify(&target("example.org", 22), &key(ED25519_A)),
-            HostKeyDecision::Reject(reason) if reason.contains("no configuration directory")
+            HostKeyDecision::Reject(reason) if reason.contains("can't store it")
         ));
         assert!(verifier.prompt.take().is_none());
     }
@@ -1311,7 +1485,6 @@ naDIaGKSzucimOcLsnahAAAADXJlbW90ZWZzLXRlc3Q=
             jump_host: false,
             algorithm: "ssh-ed25519".to_string(),
             fingerprint: fingerprint(ED25519_A),
-            other_keys: Vec::new(),
             key: PublicKey::from_openssh(ED25519_A).unwrap(),
             file: PathBuf::from("/tmp/known_hosts"),
         });
