@@ -6,7 +6,7 @@ pub use simplelog::LevelFilter as LogLevel;
 use simplelog::{ConfigBuilder, WriteLogger};
 
 use super::environment::{get_log_paths, init_cache_dir};
-use crate::utils::file::open_file;
+use crate::utils::file::open_private_file;
 
 /// Initialize logger
 pub fn init(level: LogLevel) -> Result<(), String> {
@@ -21,8 +21,8 @@ pub fn init(level: LogLevel) -> Result<(), String> {
         Err(err) => return Err(err),
     };
     let log_file_path = get_log_paths(cache_dir.as_path());
-    // Open log file
-    let file = open_file(log_file_path.as_path(), true, true, false)
+    // Open log file (owner-only permissions, since it may contain sensitive data)
+    let file = open_private_file(log_file_path.as_path())
         .map_err(|e| format!("Failed to open file {}: {}", log_file_path.display(), e))?;
     // Prepare log config
     let config = ConfigBuilder::new()
@@ -40,9 +40,12 @@ pub fn init(level: LogLevel) -> Result<(), String> {
 #[cfg(test)]
 mod test {
 
+    use serial_test::serial;
+
     use super::*;
 
     #[test]
+    #[serial] // shares the test cache dir with `environment` tests
     fn test_system_logging_setup() {
         assert!(init(LogLevel::Trace).is_ok());
     }

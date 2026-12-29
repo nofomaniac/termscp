@@ -196,6 +196,7 @@ mod tests {
     use crate::system::bookmarks_client::BookmarksClient;
 
     #[test]
+    #[serial_test::serial] // shares the test config dir with `environment` tests
     fn test_should_import_ssh_hosts() {
         let ssh_test_config = ssh_test_config();
 

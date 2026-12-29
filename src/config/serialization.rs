@@ -66,7 +66,8 @@ where
             ));
         }
     };
-    trace!("Serialized new bookmarks data: {}", data);
+    // NOTE: never log `data`: it contains encrypted secrets
+    trace!("Serialized new data ({} bytes)", data.len());
     // Write file
     match writable.write_all(data.as_bytes()) {
         Ok(_) => Ok(()),
@@ -90,7 +91,8 @@ where
             err.to_string(),
         ));
     }
-    trace!("Read bookmarks from file: {}", data);
+    // NOTE: never log `data`: it contains encrypted secrets
+    trace!("Read data from file ({} bytes)", data.len());
     // Deserialize
     match toml::de::from_str(data.as_str()) {
         Ok(deserialized) => {
