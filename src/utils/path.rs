@@ -98,9 +98,10 @@ pub enum InvalidName {
 /// Checks that `name`, the name of an entry listed by a remote server, is a single
 /// path component that can be created on the local filesystem.
 ///
-/// On every platform it rejects an empty name, `.`, `..`, and names containing `/`, `\`,
-/// `:` or control characters (NUL included). On Windows it also applies
-/// [`check_windows_name`].
+/// On every platform it rejects an empty name, `.`, `..`, and names containing `/` or
+/// control characters (NUL included). On Windows it also applies [`check_windows_name`]
+/// (`\`, `:`, device names…). On Unix `\` and `:` are ordinary characters that can't
+/// leave the directory, so names like `12:30.log` stay valid there.
 pub fn sanitize_remote_entry_name(name: &str) -> Result<&str, InvalidName> {
     if name.is_empty() {
         return Err(InvalidName::Empty);
@@ -108,12 +109,8 @@ pub fn sanitize_remote_entry_name(name: &str) -> Result<&str, InvalidName> {
     if name == "." || name == ".." {
         return Err(InvalidName::DotName);
     }
-    if name.contains(['/', '\\']) {
+    if name.contains('/') {
         return Err(InvalidName::Separator);
-    }
-    // A drive prefix (`C:`) or an NTFS alternate data stream (`file:stream`) on Windows.
-    if name.contains(':') {
-        return Err(InvalidName::Colon);
     }
     if name.chars().any(char::is_control) {
         return Err(InvalidName::ControlChar);
@@ -123,15 +120,23 @@ pub fn sanitize_remote_entry_name(name: &str) -> Result<&str, InvalidName> {
     Ok(name)
 }
 
-/// Windows-only rules for a file name: device names (`CON`, `NUL`, `COM1`…, with or
-/// without an extension), names ending with a dot or a space, and `<>"|?*`.
+/// Windows-only rules for a file name: `\` (path separator), `:` (drive prefix or NTFS
+/// alternate data stream), device names (`CON`, `NUL`, `COM1`, `CONIN$`…, with or without
+/// an extension), names ending with a dot or a space, and `<>"|?*`.
 ///
 /// Kept separate from [`sanitize_remote_entry_name`] so that it can be tested on every
-/// platform, but it is only enforced on Windows: on other systems names like `aux.c` or
-/// `con.h` are ordinary files and rejecting them would break legitimate downloads.
+/// platform, but it is only enforced on Windows: on other systems these names are
+/// ordinary files (`a:b`, `aux.c`, `con.h`) and rejecting them would break legitimate
+/// downloads.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_windows_name(name: &str) -> Result<(), InvalidName> {
-    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    const RESERVED: [&str; 7] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"];
+    if name.contains('\\') {
+        return Err(InvalidName::Separator);
+    }
+    if name.contains(':') {
+        return Err(InvalidName::Colon);
+    }
     if name.contains(['<', '>', '"', '|', '?', '*']) {
         return Err(InvalidName::WindowsInvalidChar);
     }
@@ -446,7 +451,18 @@ mod test {
     #[cfg(not(windows))]
     #[test]
     fn sanitize_does_not_apply_windows_rules_elsewhere() {
-        for name in ["aux.c", "con.txt", "trailing dot.", "trailing space "] {
+        for name in [
+            "aux.c",
+            "con.txt",
+            "CONIN$",
+            "trailing dot.",
+            "trailing space ",
+            "12:30.log",
+            "1700000000.M1P2.host:2,S",
+            r"a\b",
+            r"..\..\x.bat",
+            r"C:\x",
+        ] {
             assert_eq!(sanitize_remote_entry_name(name), Ok(name), "{name}");
         }
     }
@@ -459,10 +475,6 @@ mod test {
             ("..", InvalidName::DotName),
             ("a/b", InvalidName::Separator),
             ("/etc/passwd", InvalidName::Separator),
-            (r"..\..\x.bat", InvalidName::Separator),
-            (r"C:\x", InvalidName::Separator),
-            ("C:", InvalidName::Colon),
-            ("file.txt:stream", InvalidName::Colon),
             ("x\u{0}y", InvalidName::ControlChar),
             ("x\ny", InvalidName::ControlChar),
             ("x\u{7f}", InvalidName::ControlChar),
@@ -474,6 +486,16 @@ mod test {
 
     #[test]
     fn windows_rules() {
+        for (name, reason) in [
+            (r"..\..\x.bat", InvalidName::Separator),
+            (r"C:\x", InvalidName::Separator),
+            (r"a\b", InvalidName::Separator),
+            ("C:", InvalidName::Colon),
+            ("12:30.log", InvalidName::Colon),
+            ("file.txt:stream", InvalidName::Colon),
+        ] {
+            assert_eq!(check_windows_name(name), Err(reason), "{name:?}");
+        }
         for name in [
             "con.txt",
             "CON",
@@ -482,6 +504,9 @@ mod test {
             "COM1",
             "lpt9.log",
             "com\u{b9}",
+            "CONIN$",
+            "conout$.txt",
+            "Clock$",
         ] {
             assert_eq!(
                 check_windows_name(name),
@@ -510,6 +535,8 @@ mod test {
             "COM10",
             "lpt",
             "nul_file",
+            "CONIN",
+            "clock",
             "my file.txt",
             "zażółć.txt",
         ] {
@@ -520,6 +547,11 @@ mod test {
     #[cfg(windows)]
     #[test]
     fn sanitize_applies_windows_rules_on_windows() {
+        assert_eq!(
+            sanitize_remote_entry_name(r"..\..\x.bat"),
+            Err(InvalidName::Separator)
+        );
+        assert_eq!(sanitize_remote_entry_name("a:b"), Err(InvalidName::Colon));
         assert_eq!(
             sanitize_remote_entry_name("con.txt"),
             Err(InvalidName::WindowsReserved)
@@ -537,15 +569,19 @@ mod test {
             join_local_entry(&base, "zażółć 1.txt"),
             Ok(base.join("zażółć 1.txt"))
         );
-        for name in [
-            r"..\..\x.bat",
-            r"C:\x",
-            "a/b",
-            "..",
-            "/etc/passwd",
-            "x\u{0}y",
-        ] {
+        for name in ["a/b", "..", "/etc/passwd", "x\u{0}y"] {
             assert!(join_local_entry(&base, name).is_err(), "{name:?}");
+        }
+        // `\` and `:` are separators/prefixes only on Windows
+        for name in [r"..\..\x.bat", r"C:\x", "12:30.log"] {
+            let joined = join_local_entry(&base, name);
+            if cfg!(windows) {
+                assert!(joined.is_err(), "{name:?}");
+            } else {
+                // a single, ordinary file name inside `base` on Unix
+                assert_eq!(joined, Ok(base.join(name)), "{name:?}");
+                assert!(is_within(&base, &base.join(name)));
+            }
         }
     }
 
@@ -559,8 +595,8 @@ mod test {
             "/home/user/a:b"
         );
         assert_eq!(
-            join_entry_path(Path::new("/home/user"), "a:b", false),
-            Err(InvalidName::Colon)
+            join_entry_path(Path::new("/home/user"), "a/b", false),
+            Err(InvalidName::Separator)
         );
     }
 

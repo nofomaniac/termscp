@@ -8,12 +8,37 @@ use std::path::{Path, PathBuf};
 use remotefs::File;
 
 use super::{FileTransferActivity, LogLevel, Msg, PendingActionMsg};
+use crate::utils::path::{InvalidName, join_local_entry};
 
 /// Describes destination for sync browsing
 pub(crate) enum SyncBrowsingDestination {
+    /// A path typed by the user
     Path(String),
+    /// The name of a directory entered in the active pane, as listed by its filesystem.
+    /// When the opposite pane is the local host and the active one is remote, the name
+    /// comes from a server and is validated before use.
+    EntryName(String),
     ParentDir,
     PreviousDir,
+}
+
+/// Path to enter on the opposite pane, whose working directory is `opposite_wrkdir`,
+/// for the directory `name` entered in the active pane.
+///
+/// When `name` was listed by a server and the opposite pane is the local host, it must be
+/// a safe local file name and the result must stay inside `opposite_wrkdir`
+/// ([`join_local_entry`]). Otherwise the name is used as before, relative to the
+/// opposite pane's working directory.
+fn sync_entry_destination(
+    opposite_wrkdir: &Path,
+    name: &str,
+    name_from_server_to_local: bool,
+) -> Result<PathBuf, InvalidName> {
+    if name_from_server_to_local {
+        join_local_entry(opposite_wrkdir, name)
+    } else {
+        Ok(PathBuf::from(name))
+    }
 }
 
 /// Name of the directory to show to the user for `path`.
@@ -31,7 +56,7 @@ impl FileTransferActivity {
     pub(crate) fn action_enter_dir(&mut self, dir: File) {
         self.pane_changedir(dir.path(), true);
         if self.browser.sync_browsing && self.browser.found().is_none() {
-            self.synchronize_browsing(SyncBrowsingDestination::Path(dir.name()));
+            self.synchronize_browsing(SyncBrowsingDestination::EntryName(dir.name()));
         }
     }
 
@@ -193,6 +218,27 @@ impl FileTransferActivity {
                 }
             }
             SyncBrowsingDestination::Path(p) => Some(PathBuf::from(p.as_str())),
+            SyncBrowsingDestination::EntryName(name) => {
+                // The active pane is remote and the opposite one is the local host
+                let from_server_to_local = !is_local && !self.host_bridge_is_remote();
+                let opposite_wrkdir = self.host_bridge().wrkdir.clone();
+                match sync_entry_destination(&opposite_wrkdir, name, from_server_to_local) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        self.log_and_alert(
+                            LogLevel::Error,
+                            format!(
+                                "Cannot enter \"{name}\" on the local host: {err}; synchronized browsing disabled"
+                            ),
+                        );
+                        if self.browser.sync_browsing {
+                            self.browser.toggle_sync_browsing();
+                            self.refresh_remote_status_bar();
+                        }
+                        None
+                    }
+                }
+            }
         }
     }
 }
@@ -202,6 +248,35 @@ mod test {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn sync_entry_destination_validates_server_names_for_local_host() {
+        let wrkdir = Path::new("/home/user/dl");
+        assert_eq!(
+            sync_entry_destination(wrkdir, "zażółć dir", true),
+            Ok(wrkdir.join("zażółć dir"))
+        );
+        for name in ["..", ".", "", "a/b", "/etc", "x\u{0}y"] {
+            assert!(
+                sync_entry_destination(wrkdir, name, true).is_err(),
+                "{name:?}"
+            );
+        }
+        // `\` and `:` (e.g. `..\..\AppData`) are rejected only on Windows
+        for name in [r"..\..\AppData\Roaming", r"C:\Windows", "a:b"] {
+            let dest = sync_entry_destination(wrkdir, name, true);
+            if cfg!(windows) {
+                assert!(dest.is_err(), "{name:?}");
+            } else {
+                assert_eq!(dest, Ok(wrkdir.join(name)), "{name:?}");
+            }
+        }
+        // names entered towards a remote pane are used as before
+        assert_eq!(
+            sync_entry_destination(wrkdir, "..", false),
+            Ok(PathBuf::from(".."))
+        );
+    }
 
     #[test]
     fn should_get_dir_display_name() {

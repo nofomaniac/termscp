@@ -15,7 +15,27 @@ use formatter::Formatter;
 // Ext
 use remotefs::fs::File;
 
-use crate::utils::path::{InvalidName, join_entry_path};
+use crate::utils::path::{InvalidName, join_local_entry, join_path};
+
+/// Destination of `file` when it is marked for transfer into the directory `dst`.
+///
+/// A local destination means the entry was listed by a server: its name, as the server
+/// sent it ([`File::name`], the same one used when planning a transfer), must be a safe
+/// local file name, otherwise the entry is rejected rather than renamed. Remote
+/// destinations are built as before.
+pub fn queue_destination(
+    file: &File,
+    dst: &Path,
+    remote_dest: bool,
+) -> Result<PathBuf, InvalidName> {
+    if !remote_dest {
+        return join_local_entry(dst, &file.name());
+    }
+    Ok(match file.path().file_name() {
+        Some(name) => join_path(dst, name, true),
+        None => dst.to_path_buf(),
+    })
+}
 
 bitflags! {
     /// ExplorerOpts are bit options which provides different behaviours to `FileExplorer`
@@ -169,17 +189,12 @@ impl FileExplorer {
     /// When `dst` is local, the names come from a server: entries whose name is not a
     /// safe local file name (see [`join_entry_path`]) are not enqueued and are returned.
     pub fn enqueue_all(&mut self, dst: &Path, remote_dest: bool) -> Vec<(PathBuf, InvalidName)> {
-        let files: Vec<_> = self.iter_files().map(|f| f.path.clone()).collect();
+        let files: Vec<File> = self.iter_files().cloned().collect();
         let mut skipped = Vec::new();
         for file in files {
-            let dest = match file.file_name() {
-                Some(name) => join_entry_path(dst, &name.to_string_lossy(), remote_dest),
-                None if remote_dest => Ok(dst.to_path_buf()),
-                None => Err(InvalidName::Empty),
-            };
-            match dest {
-                Ok(dest) => self.enqueue(&file, &dest),
-                Err(err) => skipped.push((file, err)),
+            match queue_destination(&file, dst, remote_dest) {
+                Ok(dest) => self.enqueue(file.path(), &dest),
+                Err(err) => skipped.push((file.path, err)),
             }
         }
         skipped
@@ -702,13 +717,13 @@ mod tests {
         let mut explorer: FileExplorer = FileExplorer::default();
         explorer.set_files(vec![
             make_fs_entry("/srv/a.txt", false),
-            make_fs_entry("/srv/a:b", false),
+            make_fs_entry("/srv/a\u{1b}b", false),
         ]);
         let dst = Path::new("downloads");
         let skipped = explorer.enqueue_all(dst, false);
         assert_eq!(
             skipped,
-            vec![(PathBuf::from("/srv/a:b"), InvalidName::Colon)]
+            vec![(PathBuf::from("/srv/a\u{1b}b"), InvalidName::ControlChar)]
         );
         let queue = explorer.enqueued();
         assert_eq!(queue.len(), 1);
