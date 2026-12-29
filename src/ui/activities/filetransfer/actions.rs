@@ -324,7 +324,7 @@ mod test {
     #[test]
     fn plan_retargeted_download_skips_unsafe_names() {
         let ok = make_fsentry("/src/a b.txt", false);
-        let bad = make_fsentry(r"/src/..\..\x.bat", false);
+        let bad = make_fsentry("/src/x\u{0}y", false);
         let entries = vec![
             (ok.clone(), PathBuf::from("/queued/a b.txt")),
             (bad.clone(), PathBuf::from("/queued/x.bat")),
@@ -333,12 +333,19 @@ mod test {
 
         let (targets, skipped) = retarget_transfer_queue(entries.clone(), &dest_dir, false);
         assert_eq!(targets, vec![(ok.clone(), dest_dir.join("a b.txt"))]);
-        assert_eq!(skipped, vec![(bad.clone(), InvalidName::Separator)]);
+        assert_eq!(skipped, vec![(bad.clone(), InvalidName::ControlChar)]);
 
         // remote destinations get the names unchanged
         let (targets, skipped) = retarget_transfer_queue(entries, Path::new("/srv"), true);
         assert!(skipped.is_empty());
-        assert_eq!(targets[1].1.as_os_str(), r"/srv/..\..\x.bat");
+        assert_eq!(targets[1].1.as_os_str(), "/srv/x\u{0}y");
+
+        // `\` and `:` are only rejected on Windows
+        let win = make_fsentry(r"/src/..\..\x.bat", false);
+        let (targets, skipped) =
+            retarget_transfer_queue(vec![(win, PathBuf::from("/queued/x"))], &dest_dir, false);
+        assert_eq!(targets.len(), usize::from(!cfg!(windows)));
+        assert_eq!(skipped.len(), usize::from(cfg!(windows)));
     }
 
     #[test]

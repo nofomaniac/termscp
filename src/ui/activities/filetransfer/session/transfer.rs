@@ -71,11 +71,14 @@ pub(in crate::ui::activities::filetransfer) enum WorkItem {
 /// The production scan lives in [`FileTransferActivity::scan_worklist`], which
 /// inlines the same stack-walk to avoid a double `&mut self` borrow; this pure
 /// version exists to validate the flattening algorithm in isolation.
+/// `dst_is_remote` has the same meaning as in `scan_worklist`: children are planned
+/// with [`plan_children`], which leaves out unsafe names for local destinations.
 #[cfg(test)]
 fn flatten_worklist<L, P>(
     entries: &[(File, PathBuf)],
     list_dir: &mut L,
     on_progress: &mut P,
+    dst_is_remote: bool,
 ) -> Result<Vec<WorkItem>, String>
 where
     L: FnMut(&Path) -> Result<Vec<File>, String>,
@@ -96,7 +99,7 @@ where
                 return Err("aborted".to_string());
             }
             let children = list_dir(entry.path())?;
-            let (planned, _skipped) = plan_children(&dst, children, false);
+            let (planned, _skipped) = plan_children(&dst, children, dst_is_remote);
             stack.extend(planned.into_iter().rev());
         } else {
             out.push(WorkItem::CopyFile {
@@ -1040,14 +1043,22 @@ mod worklist_test {
     #[test]
     fn plan_destination_rejects_unsafe_names_for_local_targets() {
         let local_dir = Path::new("downloads").join("tmp");
-        for name in [r"..\..\x.bat", r"C:\x", "x\u{0}y", "a:b"] {
+        for (name, rejected_everywhere) in [
+            ("x\u{0}y", true),
+            ("evil\u{1b}[2J", true),
+            (r"..\..\x.bat", false),
+            (r"C:\x", false),
+            ("a:b", false),
+        ] {
             let entry = make_entry(&format!("/remote/{name}"), false);
             assert_eq!(entry.name(), name);
-            assert!(
-                FileTransferActivity::transfer_destination(&local_dir, &entry, None, false)
-                    .is_err(),
-                "{name:?}"
-            );
+            let local = FileTransferActivity::transfer_destination(&local_dir, &entry, None, false);
+            if rejected_everywhere || cfg!(windows) {
+                assert!(local.is_err(), "{name:?}");
+            } else {
+                // `\` and `:` are ordinary characters on Unix
+                assert_eq!(local, Ok(local_dir.join(name)), "{name:?}");
+            }
             // remote destinations are joined as before
             assert_eq!(
                 FileTransferActivity::transfer_destination(
@@ -1062,7 +1073,7 @@ mod worklist_test {
             );
         }
         // a name typed by the user is not a server name
-        let entry = make_entry("/remote/a:b", false);
+        let entry = make_entry("/remote/x\u{0}y", false);
         assert_eq!(
             FileTransferActivity::transfer_destination(&local_dir, &entry, Some("ab"), false)
                 .unwrap(),
@@ -1085,20 +1096,32 @@ mod worklist_test {
 
         let (planned, skipped) = plan_children(&dst, children.clone(), false);
 
-        let mut expected_ok = vec!["ok.txt", "zażółć gęślą.txt", "sub dir"];
-        let mut expected_skipped = vec![r"..\..\x.bat", r"C:\x", "x\u{0}y"];
-        // device names are only reserved on Windows
-        if cfg!(windows) {
-            expected_skipped.insert(2, "con.txt");
+        // `\`, `:` and device names are only rejected on Windows
+        let (expected_ok, expected_skipped) = if cfg!(windows) {
+            (
+                vec!["ok.txt", "zażółć gęślą.txt", "sub dir"],
+                vec![r"..\..\x.bat", r"C:\x", "con.txt", "x\u{0}y"],
+            )
         } else {
-            expected_ok.insert(1, "con.txt");
-        }
+            (
+                vec![
+                    "ok.txt",
+                    r"..\..\x.bat",
+                    r"C:\x",
+                    "con.txt",
+                    "zażółć gęślą.txt",
+                    "sub dir",
+                ],
+                vec!["x\u{0}y"],
+            )
+        };
         assert_eq!(
             planned.iter().map(|(f, _)| f.name()).collect::<Vec<_>>(),
             expected_ok
         );
         for (file, path) in &planned {
             assert_eq!(path, &dst.join(file.name()));
+            assert!(crate::utils::path::is_within(&dst, path));
         }
         assert_eq!(
             skipped.iter().map(|(f, _)| f.name()).collect::<Vec<_>>(),
@@ -1114,23 +1137,30 @@ mod worklist_test {
 
     #[test]
     fn plan_worklist_leaves_out_entries_with_unsafe_names() {
-        // Tree: /src/a -> [ok, ..\..\evil, /src/a/C:\sub -> [f], /src/a/b -> [f2]]
+        // Tree: /src/a -> [ok, evil\x1b, /src/a/sub\0dir -> [f], /src/a/b -> [f2]]
         let entries = vec![(make_entry("/src/a", true), PathBuf::from("/dst/a"))];
         let mut list_dir = |path: &Path| -> Result<Vec<File>, String> {
             match path.to_string_lossy().as_ref() {
                 "/src/a" => Ok(vec![
                     make_entry("/src/a/ok", false),
-                    make_entry(r"/src/a/..\..\evil", false),
-                    make_entry(r"/src/a/C:\sub", true),
+                    make_entry("/src/a/evil\u{1b}", false),
+                    make_entry("/src/a/sub\u{0}dir", true),
                     make_entry("/src/a/b", true),
                 ]),
                 "/src/a/b" => Ok(vec![make_entry("/src/a/b/f2", false)]),
+                "/src/a/sub\u{0}dir" => Ok(vec![make_entry("/src/a/sub\u{0}dir/f", false)]),
                 other => Err(format!("unexpected list_dir on {other}")),
             }
         };
         let mut on_progress = |_dirs: usize, _files: usize| true;
 
-        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress).unwrap();
+        // a remote destination (e.g. a bridged host) takes every name
+        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress, true).unwrap();
+        assert_eq!(out.len(), 7);
+
+        // the local host: the unsafe file and the unsafe directory (with its subtree,
+        // which is never listed) are left out
+        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress, false).unwrap();
 
         let dst = PathBuf::from;
         assert_eq!(
@@ -1239,7 +1269,7 @@ mod worklist_test {
         };
         let mut on_progress = |_dirs: usize, _files: usize| true;
 
-        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress).unwrap();
+        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress, false).unwrap();
 
         assert_eq!(
             out,
@@ -1282,7 +1312,7 @@ mod worklist_test {
             |_path: &Path| -> Result<Vec<File>, String> { panic!("list_dir must not be called") };
         let mut on_progress = |_dirs: usize, _files: usize| true;
 
-        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress).unwrap();
+        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress, false).unwrap();
 
         assert_eq!(
             out,
@@ -1310,7 +1340,7 @@ mod worklist_test {
         let mut list_dir = |_path: &Path| -> Result<Vec<File>, String> { Ok(vec![]) };
         let mut on_progress = |_dirs: usize, _files: usize| false;
 
-        let result = flatten_worklist(&entries, &mut list_dir, &mut on_progress);
+        let result = flatten_worklist(&entries, &mut list_dir, &mut on_progress, false);
         assert!(result.is_err());
     }
 }

@@ -33,14 +33,14 @@ use tuirealm::terminal::TerminalAdapter;
 
 use super::{Activity, CROSSTERM_MAX_POLL, Context, ExitReason};
 use crate::config::themes::Theme;
-use crate::explorer::{FileExplorer, FileSorting};
+use crate::explorer::{FileExplorer, FileSorting, queue_destination};
 use crate::filetransfer::{
     FileTransferParams, HostBridgeBuilder, HostBridgeParams, RemoteFsBuilder,
 };
 use crate::host::RemoteBridged;
 use crate::system::config_client::ConfigClient;
 use crate::system::watcher::FsWatcher;
-use crate::utils::path::{InvalidName, join_entry_path, sanitize_remote_entry_name};
+use crate::utils::path::{InvalidName, sanitize_remote_entry_name};
 
 /// Name of the cache file used to open or edit the entry `name` received from a server.
 fn cache_tmp_name(
@@ -363,14 +363,10 @@ impl FileTransferActivity {
 
     /// Enqueue a file to be transferred
     fn enqueue_file(&mut self, index: usize) {
-        let Some(src) = self
-            .browser
-            .explorer()
-            .get(index)
-            .map(|item| item.path().to_path_buf())
-        else {
+        let Some(file) = self.browser.explorer().get(index).cloned() else {
             return;
         };
+        let src = file.path().to_path_buf();
 
         if self.browser.explorer().enqueued().contains_key(&src) {
             debug!("File already marked, unmarking {}", src.display());
@@ -381,13 +377,8 @@ impl FileTransferActivity {
             // name, so the queued entry holds the full target path (not just the dir).
             let dest_dir = self.browser.other_explorer_no_found().wrkdir.clone();
             let remote_dest = self.is_local_tab() || self.host_bridge_is_remote();
-            let dest = match src.file_name() {
-                // Names listed by a server must be safe to create on the local host
-                Some(name) => join_entry_path(&dest_dir, &name.to_string_lossy(), remote_dest),
-                None if remote_dest => Ok(dest_dir),
-                None => Err(InvalidName::Empty),
-            };
-            match dest {
+            // Names listed by a server must be safe to create on the local host
+            match queue_destination(&file, &dest_dir, remote_dest) {
                 Ok(dest) => self.browser.explorer_mut().enqueue(&src, &dest),
                 Err(err) => {
                     self.log_and_alert(
@@ -617,16 +608,18 @@ mod test {
 
     #[test]
     fn cache_tmp_name_rejects_unsafe_names() {
-        for (name, ext) in [
-            (r"..\..\x.bat", Some("bat")),
-            (r"C:\x", None),
-            ("a/b", None),
-            ("..", None),
-            ("x\u{0}y", None),
-        ] {
+        for (name, ext) in [("a/b", None), ("..", None), ("x\u{0}y", None)] {
             assert!(cache_tmp_name(name, ext, 42).is_err(), "{name:?}");
         }
         // the extension is checked too
-        assert!(cache_tmp_name("x", Some(r"\..\y"), 42).is_err());
+        assert!(cache_tmp_name("x", Some("/../y"), 42).is_err());
+        // `\` and `:` only on Windows: on Unix `12:30.log` can still be opened/edited
+        for name in [r"..\..\x.bat", r"C:\x", "12:30.log"] {
+            assert_eq!(
+                cache_tmp_name(name, None, 42).is_err(),
+                cfg!(windows),
+                "{name:?}"
+            );
+        }
     }
 }
