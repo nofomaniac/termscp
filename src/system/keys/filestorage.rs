@@ -9,6 +9,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::{KeyStorage, KeyStorageError};
+use crate::utils::fs_secure;
+
+/// Permissions of the key file after it has been written (owner read-only)
+#[cfg(posix)]
+pub const KEY_FILE_MODE: u32 = 0o400;
 
 /// File storage is an implementation o the `KeyStorage` which uses a file to store the key
 pub struct FileStorage {
@@ -58,23 +63,33 @@ impl KeyStorage for FileStorage {
     /// Set the key into the key storage
     fn set_key(&self, storage_id: &str, key: &str) -> Result<(), KeyStorageError> {
         let key_file: PathBuf = self.make_file_path(storage_id);
-        // Write key
-        match OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(key_file.as_path())
-        {
+        // Make an existing read-only key file writable by the owner, so it can be replaced
+        #[cfg(posix)]
+        if key_file.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                key_file.as_path(),
+                Permissions::from_mode(fs_secure::PRIVATE_FILE_MODE),
+            );
+        }
+        // Write key; the file is accessible only by the owner
+        match fs_secure::create_private_file(key_file.as_path()) {
             Ok(mut file) => {
                 // Write key to file
                 if file.write_all(key.as_bytes()).is_err() {
                     return Err(KeyStorageError::ProviderError);
                 }
-                // Set file to readonly
+                // Set file to readonly (0400 on Unix: never readable by group and others)
                 let mut permissions: Permissions = file
                     .metadata()
                     .map_err(|_| KeyStorageError::ProviderError)?
                     .permissions();
+                #[cfg(posix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    permissions.set_mode(KEY_FILE_MODE);
+                }
+                #[cfg(not(posix))]
                 permissions.set_readonly(true);
                 let _ = file.set_permissions(permissions);
                 Ok(())
@@ -122,6 +137,25 @@ mod tests {
         assert!(storage.set_key(app_name, secret).is_ok());
         // Get secret
         assert_eq!(storage.get_key(app_name).ok().unwrap().as_str(), secret);
+    }
+
+    #[test]
+    #[cfg(posix)]
+    fn should_write_key_file_readable_only_by_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let key_dir = tempfile::TempDir::new().unwrap();
+        let storage = FileStorage::new(key_dir.path());
+        let key_file = storage.make_file_path("termscp");
+        // Pre-existing key file with world-readable permissions (old termscp: 0444)
+        std::fs::write(&key_file, b"old-key").unwrap();
+        std::fs::set_permissions(&key_file, Permissions::from_mode(0o444)).unwrap();
+        // Replace key
+        assert!(storage.set_key("termscp", "new-key").is_ok());
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, KEY_FILE_MODE);
+        assert_eq!(mode & 0o077, 0);
+        assert_eq!(storage.get_key("termscp").unwrap(), "new-key");
     }
 
     #[test]

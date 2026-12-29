@@ -88,7 +88,53 @@ pub fn init_config_dir() -> Result<Option<PathBuf>, String> {
     // Migrate an existing configuration from the legacy location, if necessary,
     // before creating (and thus claiming) the new directory.
     migrate_config_dir(legacy_config_dir().as_deref(), dir)?;
-    init_dir(dir).map(Option::Some)
+    let dir = init_dir(dir)?;
+    secure_config_dir(dir.as_path());
+    Ok(Some(dir))
+}
+
+/// Names of the files in the configuration directory which may contain secrets
+const PRIVATE_CONFIG_FILES: &[&str] = &["config.toml", "bookmarks.toml", ".bookmarks.key"];
+/// Name of the directory where termscp stores the SSH keys
+const SSH_KEYS_DIR: &str = ".ssh";
+
+/// Remove group and others permissions from termscp's configuration directory and the
+/// files in it which may contain secrets (configuration, bookmarks, bookmarks key, SSH
+/// keys). Older versions of termscp created them with the default umask.
+///
+/// Only termscp's own files are touched: symbolic links are never followed, so for
+/// instance the user's `~/.ssh` is never modified. Failures are only logged.
+fn secure_config_dir(dir: &Path) {
+    use crate::utils::fs_secure::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, tighten_permissions};
+
+    let ssh_dir = dir.join(SSH_KEYS_DIR);
+    let mut targets: Vec<(PathBuf, u32)> = vec![
+        (dir.to_path_buf(), PRIVATE_DIR_MODE),
+        (ssh_dir.clone(), PRIVATE_DIR_MODE),
+    ];
+    targets.extend(
+        PRIVATE_CONFIG_FILES
+            .iter()
+            .map(|name| (dir.join(name), PRIVATE_FILE_MODE)),
+    );
+    // SSH keys, only if `.ssh` is a real directory (not a link to somewhere else)
+    let ssh_dir_is_dir = std::fs::symlink_metadata(&ssh_dir)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    if ssh_dir_is_dir && let Ok(entries) = std::fs::read_dir(&ssh_dir) {
+        targets.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "key"))
+                .map(|path| (path, PRIVATE_FILE_MODE)),
+        );
+    }
+    for (path, mode) in targets {
+        if let Err(err) = tighten_permissions(path.as_path(), mode) {
+            warn!("Could not fix permissions of {}: {}", path.display(), err);
+        }
+    }
 }
 
 /// Get termscp cache directory path and initialize it.
@@ -271,6 +317,74 @@ mod tests {
         assert!(migrate_config_dir(Some(missing.as_path()), new_dir.as_path()).is_ok());
         assert!(!new_dir.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(posix)]
+    fn should_secure_existing_config_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode_of = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let set_mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("termscp");
+        let ssh = dir.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        // Files as created by older versions with umask 022
+        for name in ["config.toml", "bookmarks.toml", "theme.toml"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            set_mode(&dir.join(name), 0o644);
+        }
+        std::fs::write(dir.join(".bookmarks.key"), b"key").unwrap();
+        set_mode(&dir.join(".bookmarks.key"), 0o444);
+        std::fs::write(ssh.join("pi@host.key"), b"key").unwrap();
+        set_mode(&ssh.join("pi@host.key"), 0o644);
+        set_mode(&ssh, 0o755);
+        set_mode(&dir, 0o755);
+        // A link to a file outside termscp's directory must not be touched
+        let outside = tmp.path().join("id_rsa");
+        std::fs::write(&outside, b"user key").unwrap();
+        set_mode(&outside, 0o644);
+        std::os::unix::fs::symlink(&outside, ssh.join("link.key")).unwrap();
+
+        secure_config_dir(dir.as_path());
+
+        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&ssh), 0o700);
+        assert_eq!(mode_of(&dir.join("config.toml")), 0o600);
+        assert_eq!(mode_of(&dir.join("bookmarks.toml")), 0o600);
+        assert_eq!(mode_of(&dir.join(".bookmarks.key")), 0o400);
+        assert_eq!(mode_of(&ssh.join("pi@host.key")), 0o600);
+        // Not a secret: left untouched
+        assert_eq!(mode_of(&dir.join("theme.toml")), 0o644);
+        assert_eq!(mode_of(&outside), 0o644);
+    }
+
+    #[test]
+    #[cfg(posix)]
+    fn should_not_follow_linked_ssh_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("termscp");
+        std::fs::create_dir_all(&dir).unwrap();
+        // `.ssh` is a link to a directory outside of termscp's configuration
+        let user_ssh = tmp.path().join("user-ssh");
+        std::fs::create_dir_all(&user_ssh).unwrap();
+        let user_key = user_ssh.join("id.key");
+        std::fs::write(&user_key, b"key").unwrap();
+        std::fs::set_permissions(&user_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&user_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&user_ssh, dir.join(".ssh")).unwrap();
+
+        secure_config_dir(dir.as_path());
+
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_of(&user_key), 0o644);
+        assert_eq!(mode_of(&user_ssh), 0o755);
     }
 
     #[test]

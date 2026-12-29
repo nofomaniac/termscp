@@ -4,7 +4,7 @@
 
 // Locals
 // Ext
-use std::fs::{File, OpenOptions, create_dir, remove_file};
+use std::fs::{File, OpenOptions, remove_file};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -14,6 +14,7 @@ use crate::config::params::{DEFAULT_NOTIFICATION_TRANSFER_THRESHOLD, UserConfig}
 use crate::config::serialization::{SerializerError, SerializerErrorKind, deserialize, serialize};
 use crate::explorer::GroupDirs;
 use crate::filetransfer::FileTransferProtocol;
+use crate::utils::fs_secure;
 
 // Types
 pub type SshHost = (String, String, PathBuf); // 0: host, 1: username, 2: RSA key path
@@ -43,9 +44,9 @@ impl ConfigClient {
             ssh_key_dir: PathBuf::from(ssh_key_dir),
             degraded: false,
         };
-        // If ssh key directory doesn't exist, create it
+        // If ssh key directory doesn't exist, create it (accessible only by the owner)
         if !ssh_key_dir.exists() {
-            if let Err(err) = create_dir(ssh_key_dir) {
+            if let Err(err) = fs_secure::create_private_dir(ssh_key_dir) {
                 error!("Failed to create SSH key dir: {}", err);
                 return Err(SerializerError::new_ex(
                     SerializerErrorKind::Io,
@@ -253,8 +254,12 @@ impl ConfigClient {
             ssh_key_path.display(),
             host_name
         );
-        // Write key to file
-        let mut f: File = match File::create(ssh_key_path.as_path()) {
+        // Make sure the key directory is private, then write the key (0600 on Unix)
+        if let Err(err) = fs_secure::create_private_dir(self.ssh_key_dir.as_path()) {
+            error!("Failed to secure SSH key directory: {}", err);
+            return Self::make_io_err(err);
+        }
+        let mut f: File = match fs_secure::create_private_file(ssh_key_path.as_path()) {
             Ok(f) => f,
             Err(err) => return Self::make_io_err(err),
         };
@@ -331,13 +336,8 @@ impl ConfigClient {
                 String::from("Configuration won't be saved, since in degraded mode"),
             ));
         }
-        // Open file
-        match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(self.config_path.as_path())
-        {
+        // Open file (accessible only by the owner)
+        match fs_secure::create_private_file(self.config_path.as_path()) {
             Ok(writer) => serialize(&self.config, Box::new(writer)),
             Err(err) => {
                 error!("Failed to write configuration file: {}", err);
@@ -724,6 +724,38 @@ mod tests {
         assert!(client.get_ssh_key("test").is_none());
         // Delete key
         assert!(client.del_ssh_key("192.168.1.31", "pi").is_ok());
+    }
+
+    #[test]
+    #[cfg(posix)]
+    fn should_write_ssh_keys_and_config_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let tmp_dir: TempDir = TempDir::new().ok().unwrap();
+        let (cfg_path, key_path): (PathBuf, PathBuf) = get_paths(tmp_dir.path());
+        let mut client = ConfigClient::new(cfg_path.as_path(), key_path.as_path()).unwrap();
+        assert_eq!(mode_of(key_path.as_path()), 0o700);
+        assert_eq!(mode_of(cfg_path.as_path()), 0o600);
+        // Key directory created by an older version with umask 022
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Existing config file with wide permissions
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Existing key file with wide permissions is overwritten
+        let key_file = key_path.join("pi@192.168.1.31.key");
+        std::fs::write(&key_file, b"old").unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let rsa_key: String = get_sample_rsa_key();
+        assert!(
+            client
+                .add_ssh_key("192.168.1.31", "pi", rsa_key.as_str())
+                .is_ok()
+        );
+        assert_eq!(mode_of(key_file.as_path()), 0o600);
+        assert_eq!(mode_of(key_path.as_path()), 0o700);
+        assert_eq!(mode_of(cfg_path.as_path()), 0o600);
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), rsa_key);
     }
 
     #[test]
