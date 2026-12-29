@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bytesize::ByteSize;
-use remotefs::fs::File;
+use remotefs::fs::{File, Metadata, UnixPex};
 use thiserror::Error;
 
 use crate::host::{HostError, HostReader, HostWriter};
 use crate::ui::activities::filetransfer::{FileTransferActivity, LogLevel};
 use crate::utils::fmt::fmt_millis;
-use crate::utils::path::join_path;
+use crate::utils::path::{InvalidName, join_entry_path, join_path};
 
 /// Buffer size for remote I/O
 const BUFSIZE: usize = 65535;
@@ -96,11 +96,8 @@ where
                 return Err("aborted".to_string());
             }
             let children = list_dir(entry.path())?;
-            for child in children.into_iter().rev() {
-                let mut child_dst = dst.clone();
-                child_dst.push(child.name());
-                stack.push((child, child_dst));
-            }
+            let (planned, _skipped) = plan_children(&dst, children, false);
+            stack.extend(planned.into_iter().rev());
         } else {
             out.push(WorkItem::CopyFile {
                 src: entry.clone(),
@@ -121,17 +118,78 @@ fn selection_has_dirs(entries: &[(File, PathBuf)]) -> bool {
     entries.iter().any(|(f, _)| f.is_dir())
 }
 
+/// Entries whose destination could not be planned, with the reason.
+type SkippedEntries = Vec<(File, InvalidName)>;
+
+/// Plans the destination of each child of a scanned directory inside `dst`.
+///
+/// Children are returned in listing order. When `dst_is_remote` is false (a download to
+/// the local host) a child whose name is not a safe local file name is left out and
+/// returned in the second list, so the caller can log it and go on with the rest.
+fn plan_children(
+    dst: &Path,
+    children: Vec<File>,
+    dst_is_remote: bool,
+) -> (Vec<(File, PathBuf)>, SkippedEntries) {
+    let mut planned = Vec::with_capacity(children.len());
+    let mut skipped = Vec::new();
+    for child in children {
+        match join_entry_path(dst, &child.name(), dst_is_remote) {
+            Ok(child_dst) => planned.push((child, child_dst)),
+            Err(err) => skipped.push((child, err)),
+        }
+    }
+    (planned, skipped)
+}
+
+/// Metadata to apply to a file or directory created on the local host by a download:
+/// the server's metadata without write permission for group and others.
+fn local_download_metadata(metadata: &Metadata) -> Metadata {
+    let mut metadata = metadata.clone();
+    metadata.mode = metadata
+        .mode
+        .map(|mode| UnixPex::from(u32::from(mode) & !0o022));
+    metadata
+}
+
 impl FileTransferActivity {
     /// Builds the full target for a transfer or its overwrite check.
+    ///
+    /// A name typed by the user (`save_as`) is used as-is. Otherwise the entry's own name
+    /// is used, which must be a safe file name when the destination is local
+    /// (see [`join_entry_path`]).
     pub(in crate::ui::activities::filetransfer) fn transfer_destination(
         directory: &Path,
         entry: &File,
         save_as: Option<&str>,
         remote: bool,
-    ) -> PathBuf {
+    ) -> Result<PathBuf, InvalidName> {
         match save_as {
-            Some(name) => join_path(directory, name, remote),
-            None => join_path(directory, entry.name(), remote),
+            Some(name) => Ok(join_path(directory, name, remote)),
+            None => join_entry_path(directory, &entry.name(), remote),
+        }
+    }
+
+    /// Logs the entries left out of a download because of their name.
+    pub(in crate::ui::activities::filetransfer) fn log_skipped_entries(
+        &mut self,
+        skipped: &[(File, InvalidName)],
+    ) {
+        for (entry, err) in skipped {
+            self.log(
+                LogLevel::Error,
+                format!("Skipped \"{}\": {err}", entry.path().display()),
+            );
+        }
+    }
+
+    /// Metadata to apply to a downloaded entry at its destination. Downloads to the local
+    /// host drop write permission for group and others; see [`local_download_metadata`].
+    fn download_target_metadata(&self, metadata: &Metadata) -> Metadata {
+        if self.host_bridge_is_remote() {
+            metadata.clone()
+        } else {
+            local_download_metadata(metadata)
         }
     }
 
@@ -184,14 +242,18 @@ impl FileTransferActivity {
         self.view();
         // Get remote path
         let file_name: String = file.name();
-        let remote_path =
-            Self::transfer_destination(curr_remote_path, file, dst_name.as_deref(), true);
-        // Send (counting is owned by `filetransfer_send_one` / `_with_stream`)
-        let result = self.filetransfer_send_one(file, remote_path.as_path(), file_name);
+        let result =
+            match Self::transfer_destination(curr_remote_path, file, dst_name.as_deref(), true) {
+                // Send (counting is owned by `filetransfer_send_one` / `_with_stream`)
+                Ok(remote_path) => self
+                    .filetransfer_send_one(file, remote_path.as_path(), file_name)
+                    .map_err(|x| x.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
         // Umount progress bar
         self.umount_progress_bar();
         // Return result
-        result.map_err(|x| x.to_string())
+        result
     }
 
     /// Send a `TransferPayload` of type `Any` by delegating to the work-queue.
@@ -201,7 +263,8 @@ impl FileTransferActivity {
         curr_remote_path: &Path,
         dst_name: Option<String>,
     ) -> Result<(), String> {
-        let dst = Self::transfer_destination(curr_remote_path, entry, dst_name.as_deref(), true);
+        let dst = Self::transfer_destination(curr_remote_path, entry, dst_name.as_deref(), true)
+            .map_err(|err| err.to_string())?;
         self.filetransfer_send_transfer_queue(&[(entry.clone(), dst)])
     }
 
@@ -257,10 +320,9 @@ impl FileTransferActivity {
                 };
                 match listed {
                     Ok(children) => {
-                        for child in children.into_iter().rev() {
-                            let child_dst = join_path(&dst, child.name(), dst_is_remote);
-                            stack.push((child, child_dst));
-                        }
+                        let (planned, skipped) = plan_children(&dst, children, dst_is_remote);
+                        self.log_skipped_entries(&skipped);
+                        stack.extend(planned.into_iter().rev());
                     }
                     Err(err) => {
                         self.log_and_alert(
@@ -597,7 +659,8 @@ impl FileTransferActivity {
             entry,
             dst_name.as_deref(),
             self.host_bridge_is_remote(),
-        );
+        )
+        .map_err(|err| format!("\"{}\": {err}", entry.path().display()))?;
         self.filetransfer_recv_transfer_queue(&[(entry.clone(), dst)])
     }
 
@@ -684,11 +747,12 @@ impl FileTransferActivity {
                     {
                         Ok(_) => {
                             // Apply remote dir mode/timestamps to the created local dir
+                            let metadata = self.download_target_metadata(src.metadata());
                             if let Err(err) = self
                                 .browser
                                 .local_pane_mut()
                                 .fs
-                                .setstat(dst.as_path(), src.metadata())
+                                .setstat(dst.as_path(), &metadata)
                             {
                                 self.log(
                                     LogLevel::Error,
@@ -872,11 +936,12 @@ impl FileTransferActivity {
             .map_err(TransferErrorReason::HostError)?;
 
         // Apply file mode to file
+        let metadata = self.download_target_metadata(remote.metadata());
         if let Err(err) = self
             .browser
             .local_pane_mut()
             .fs
-            .setstat(host_bridge, remote.metadata())
+            .setstat(host_bridge, &metadata)
         {
             self.log(
                 LogLevel::Error,
@@ -962,12 +1027,197 @@ mod worklist_test {
             &entry,
             None,
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(remote.as_os_str(), "/home/user/tmp/file.txt");
 
         let local_dir = Path::new("downloads").join("tmp");
-        let local = FileTransferActivity::transfer_destination(&local_dir, &entry, None, false);
+        let local =
+            FileTransferActivity::transfer_destination(&local_dir, &entry, None, false).unwrap();
         assert_eq!(local.as_os_str(), local_dir.join("file.txt").as_os_str());
+    }
+
+    #[test]
+    fn plan_destination_rejects_unsafe_names_for_local_targets() {
+        let local_dir = Path::new("downloads").join("tmp");
+        for name in [r"..\..\x.bat", r"C:\x", "x\u{0}y", "a:b"] {
+            let entry = make_entry(&format!("/remote/{name}"), false);
+            assert_eq!(entry.name(), name);
+            assert!(
+                FileTransferActivity::transfer_destination(&local_dir, &entry, None, false)
+                    .is_err(),
+                "{name:?}"
+            );
+            // remote destinations are joined as before
+            assert_eq!(
+                FileTransferActivity::transfer_destination(
+                    Path::new("/home/user"),
+                    &entry,
+                    None,
+                    true
+                )
+                .unwrap()
+                .as_os_str(),
+                crate::utils::path::join_remote(Path::new("/home/user"), name).as_os_str()
+            );
+        }
+        // a name typed by the user is not a server name
+        let entry = make_entry("/remote/a:b", false);
+        assert_eq!(
+            FileTransferActivity::transfer_destination(&local_dir, &entry, Some("ab"), false)
+                .unwrap(),
+            local_dir.join("ab")
+        );
+    }
+
+    #[test]
+    fn plan_children_skips_unsafe_names_for_local_targets() {
+        let dst = Path::new("/dst").join("dir");
+        let children = vec![
+            make_entry("/src/dir/ok.txt", false),
+            make_entry(r"/src/dir/..\..\x.bat", false),
+            make_entry(r"/src/dir/C:\x", false),
+            make_entry("/src/dir/con.txt", false),
+            make_entry("/src/dir/x\u{0}y", false),
+            make_entry("/src/dir/zażółć gęślą.txt", false),
+            make_entry("/src/dir/sub dir", true),
+        ];
+
+        let (planned, skipped) = plan_children(&dst, children.clone(), false);
+
+        let mut expected_ok = vec!["ok.txt", "zażółć gęślą.txt", "sub dir"];
+        let mut expected_skipped = vec![r"..\..\x.bat", r"C:\x", "x\u{0}y"];
+        // device names are only reserved on Windows
+        if cfg!(windows) {
+            expected_skipped.insert(2, "con.txt");
+        } else {
+            expected_ok.insert(1, "con.txt");
+        }
+        assert_eq!(
+            planned.iter().map(|(f, _)| f.name()).collect::<Vec<_>>(),
+            expected_ok
+        );
+        for (file, path) in &planned {
+            assert_eq!(path, &dst.join(file.name()));
+        }
+        assert_eq!(
+            skipped.iter().map(|(f, _)| f.name()).collect::<Vec<_>>(),
+            expected_skipped
+        );
+
+        // remote destinations keep every name unchanged
+        let (planned, skipped) = plan_children(Path::new("/dst/dir"), children, true);
+        assert!(skipped.is_empty());
+        assert_eq!(planned.len(), 7);
+        assert_eq!(planned[1].1.as_os_str(), r"/dst/dir/..\..\x.bat");
+    }
+
+    #[test]
+    fn plan_worklist_leaves_out_entries_with_unsafe_names() {
+        // Tree: /src/a -> [ok, ..\..\evil, /src/a/C:\sub -> [f], /src/a/b -> [f2]]
+        let entries = vec![(make_entry("/src/a", true), PathBuf::from("/dst/a"))];
+        let mut list_dir = |path: &Path| -> Result<Vec<File>, String> {
+            match path.to_string_lossy().as_ref() {
+                "/src/a" => Ok(vec![
+                    make_entry("/src/a/ok", false),
+                    make_entry(r"/src/a/..\..\evil", false),
+                    make_entry(r"/src/a/C:\sub", true),
+                    make_entry("/src/a/b", true),
+                ]),
+                "/src/a/b" => Ok(vec![make_entry("/src/a/b/f2", false)]),
+                other => Err(format!("unexpected list_dir on {other}")),
+            }
+        };
+        let mut on_progress = |_dirs: usize, _files: usize| true;
+
+        let out = flatten_worklist(&entries, &mut list_dir, &mut on_progress).unwrap();
+
+        let dst = PathBuf::from;
+        assert_eq!(
+            out,
+            vec![
+                WorkItem::Mkdir {
+                    src: make_entry("/src/a", true),
+                    dst: PathBuf::from("/dst/a"),
+                },
+                WorkItem::CopyFile {
+                    src: make_entry("/src/a/ok", false),
+                    dst: dst("/dst/a/ok"),
+                },
+                WorkItem::Mkdir {
+                    src: make_entry("/src/a/b", true),
+                    dst: dst("/dst/a/b"),
+                },
+                WorkItem::CopyFile {
+                    src: make_entry("/src/a/b/f2", false),
+                    dst: dst("/dst/a/b/f2"),
+                },
+            ]
+        );
+    }
+
+    #[cfg(posix)]
+    #[test]
+    fn download_drops_group_and_other_write_permission() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use tempfile::TempDir;
+
+        use crate::host::{HostBridge, Localhost};
+
+        let tmp = TempDir::new().unwrap();
+        let mut host = Localhost::new(tmp.path().to_path_buf()).unwrap();
+        // entry listed by the server with mode 0777
+        let remote = File::new(
+            "/remote/script.sh",
+            Metadata::default()
+                .file_type(FileType::File)
+                .mode(UnixPex::from(0o777)),
+        );
+        let dir = File::new(
+            "/remote/dir",
+            Metadata::default()
+                .file_type(FileType::Directory)
+                .mode(UnixPex::from(0o777)),
+        );
+        let file_path = tmp.path().join("script.sh");
+        let dir_path = tmp.path().join("dir");
+        std::fs::write(&file_path, b"x").unwrap();
+        std::fs::create_dir(&dir_path).unwrap();
+
+        host.setstat(&file_path, &local_download_metadata(remote.metadata()))
+            .unwrap();
+        host.setstat(&dir_path, &local_download_metadata(dir.metadata()))
+            .unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&file_path), 0o755);
+        assert_eq!(mode(&dir_path), 0o755);
+        // narrower modes are kept as they are
+        let private = File::new(
+            "/remote/private",
+            Metadata::default()
+                .file_type(FileType::File)
+                .mode(UnixPex::from(0o640)),
+        );
+        host.setstat(&file_path, &local_download_metadata(private.metadata()))
+            .unwrap();
+        assert_eq!(mode(&file_path), 0o640);
+    }
+
+    #[test]
+    fn local_download_metadata_masks_only_the_mode() {
+        let metadata = make_entry("/remote/x", false)
+            .metadata()
+            .clone()
+            .mode(UnixPex::from(0o777));
+        let masked = local_download_metadata(&metadata);
+        assert_eq!(masked.mode.map(u32::from), Some(0o755));
+        assert_eq!(masked.modified, metadata.modified);
+        assert_eq!(masked.size, metadata.size);
+        let mut no_mode = metadata.clone();
+        no_mode.mode = None;
+        assert_eq!(local_download_metadata(&no_mode).mode, None);
     }
 
     #[test]

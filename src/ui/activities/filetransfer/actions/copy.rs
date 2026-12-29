@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use remotefs::File;
 
 use super::{FileTransferActivity, LogLevel, SelectedFile, TransferPayload};
+use crate::utils::path::join_local_entry;
 
 impl FileTransferActivity {
     /// Copy the currently selected file(s) via the active tab's pane.
@@ -81,9 +82,15 @@ impl FileTransferActivity {
                     return Err(err.to_string());
                 }
             };
-            // Get path of dest
-            let mut tempdir_path: PathBuf = tempdir.path().to_path_buf();
-            tempdir_path.push(entry.name());
+            // Get path of dest; the name comes from the server
+            let tempdir_path: PathBuf = match join_local_entry(tempdir.path(), &entry.name()) {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = format!("Copy failed: \"{}\": {err}", entry.path().display());
+                    self.log_and_alert(LogLevel::Error, msg.clone());
+                    return Err(msg);
+                }
+            };
             // Download file
             if let Err(err) =
                 self.filetransfer_recv(TransferPayload::Any(entry), tempdir.path(), None)

@@ -40,7 +40,23 @@ use crate::filetransfer::{
 use crate::host::RemoteBridged;
 use crate::system::config_client::ConfigClient;
 use crate::system::watcher::FsWatcher;
-use crate::utils::path::join_path;
+use crate::utils::path::{InvalidName, join_entry_path, sanitize_remote_entry_name};
+
+/// Name of the cache file used to open or edit the entry `name` received from a server.
+fn cache_tmp_name(
+    name: &str,
+    file_type: Option<&str>,
+    millis: u128,
+) -> Result<String, InvalidName> {
+    sanitize_remote_entry_name(name)?;
+    let tmp_name = match file_type {
+        None => format!("{name}-{millis}"),
+        Some(file_type) => format!("{name}-{millis}.{file_type}"),
+    };
+    // the extension is part of `name`, but check the final name as a whole anyway
+    sanitize_remote_entry_name(&tmp_name)?;
+    Ok(tmp_name)
+}
 
 // -- components
 
@@ -363,15 +379,23 @@ impl FileTransferActivity {
             debug!("Marking file {}", src.display());
             // Destination is the other pane's working directory joined with the file
             // name, so the queued entry holds the full target path (not just the dir).
-            let mut dest = self.browser.other_explorer_no_found().wrkdir.clone();
-            if let Some(name) = src.file_name() {
-                dest = join_path(
-                    &dest,
-                    name,
-                    self.is_local_tab() || self.host_bridge_is_remote(),
-                );
+            let dest_dir = self.browser.other_explorer_no_found().wrkdir.clone();
+            let remote_dest = self.is_local_tab() || self.host_bridge_is_remote();
+            let dest = match src.file_name() {
+                // Names listed by a server must be safe to create on the local host
+                Some(name) => join_entry_path(&dest_dir, &name.to_string_lossy(), remote_dest),
+                None if remote_dest => Ok(dest_dir),
+                None => Err(InvalidName::Empty),
+            };
+            match dest {
+                Ok(dest) => self.browser.explorer_mut().enqueue(&src, &dest),
+                Err(err) => {
+                    self.log_and_alert(
+                        LogLevel::Error,
+                        format!("Could not mark \"{}\": {err}", src.display()),
+                    );
+                }
             }
-            self.browser.explorer_mut().enqueue(&src, &dest);
         }
         self.reload_browser_file_list();
         self.refresh_host_bridge_transfer_queue();
@@ -381,7 +405,13 @@ impl FileTransferActivity {
     fn enqueue_all(&mut self) {
         let dest = self.browser.other_explorer_no_found().wrkdir.clone();
         let remote_dest = self.is_local_tab() || self.host_bridge_is_remote();
-        self.browser.explorer_mut().enqueue_all(&dest, remote_dest);
+        let skipped = self.browser.explorer_mut().enqueue_all(&dest, remote_dest);
+        for (src, err) in skipped {
+            self.log(
+                LogLevel::Error,
+                format!("Could not mark \"{}\": {err}", src.display()),
+            );
+        }
         self.reload_browser_file_list();
         self.refresh_host_bridge_transfer_queue();
         self.refresh_remote_transfer_queue();
@@ -394,22 +424,19 @@ impl FileTransferActivity {
         self.refresh_remote_transfer_queue();
     }
 
-    /// Get file name for a file in cache
-    fn get_cache_tmp_name(&self, name: &str, file_type: Option<&str>) -> Option<String> {
-        self.cache.as_ref().map(|_| {
-            let base: String = format!(
-                "{}-{}",
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis()
-            );
-            match file_type {
-                None => base,
-                Some(file_type) => format!("{base}.{file_type}"),
-            }
-        })
+    /// Get file name for a file in cache.
+    ///
+    /// `name` comes from the server, so it must be a safe local file name.
+    fn get_cache_tmp_name(&self, name: &str, file_type: Option<&str>) -> Result<String, String> {
+        if self.cache.is_none() {
+            return Err(String::from("Could not create tempdir"));
+        }
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        cache_tmp_name(name, file_type, millis)
+            .map_err(|err| format!("Could not create temporary file for \"{name}\": {err}"))
     }
 
     /// Returns a reference to context
@@ -570,5 +597,36 @@ impl Activity for FileTransferActivity {
 fn ui_result<T>(result: Result<T, impl std::fmt::Display>) {
     if let Err(err) = result {
         error!("UI operation failed: {err}");
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn cache_tmp_name_keeps_safe_names() {
+        assert_eq!(
+            cache_tmp_name("my file.txt", Some("txt"), 42).unwrap(),
+            "my file.txt-42.txt"
+        );
+        assert_eq!(cache_tmp_name("zażółć", None, 42).unwrap(), "zażółć-42");
+    }
+
+    #[test]
+    fn cache_tmp_name_rejects_unsafe_names() {
+        for (name, ext) in [
+            (r"..\..\x.bat", Some("bat")),
+            (r"C:\x", None),
+            ("a/b", None),
+            ("..", None),
+            ("x\u{0}y", None),
+        ] {
+            assert!(cache_tmp_name(name, ext, 42).is_err(), "{name:?}");
+        }
+        // the extension is checked too
+        assert!(cache_tmp_name("x", Some(r"\..\y"), 42).is_err());
     }
 }

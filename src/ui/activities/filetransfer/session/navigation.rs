@@ -9,6 +9,7 @@ use remotefs::fs::{File, Metadata};
 use super::transfer::TransferPayload;
 use crate::host::HostError;
 use crate::ui::activities::filetransfer::{FileTransferActivity, LogLevel};
+use crate::utils::path::join_local_entry;
 
 impl FileTransferActivity {
     // -- reload directory --
@@ -186,11 +187,13 @@ impl FileTransferActivity {
         file: &File,
     ) -> Result<PathBuf, String> {
         let tmpfile: PathBuf = match self.cache.as_ref() {
-            Some(cache) => {
-                let mut p: PathBuf = cache.path().to_path_buf();
-                p.push(file.name());
-                p
-            }
+            // The name comes from the server: it must be a safe local file name
+            Some(cache) => join_local_entry(cache.path(), &file.name()).map_err(|err| {
+                format!(
+                    "Could not create tempfile for \"{}\": {err}",
+                    file.path().display()
+                )
+            })?,
             None => {
                 return Err(String::from(
                     "Could not create tempfile: cache not available",

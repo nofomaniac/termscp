@@ -77,10 +77,10 @@ impl FileTransferActivity {
         // Download file
         let tmpfile: String =
             match self.get_cache_tmp_name(&entry.name(), entry.extension().as_deref()) {
-                None => {
-                    return Err("Could not create tempdir".to_string());
+                Err(err) => {
+                    return Err(err);
                 }
-                Some(p) => p,
+                Ok(p) => p,
             };
         let cache: PathBuf = match self.cache.as_ref() {
             None => {
