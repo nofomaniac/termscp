@@ -2,12 +2,18 @@
 //!
 //! Stores bookmark-specific Kubernetes connection settings.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::filetransfer::params::KubeProtocolParams;
+use crate::filetransfer::params::redact::redact_opt_url;
 
 /// Extra Connection parameters for Kube protocol
-#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq, Default)]
+///
+/// `Debug` is implemented manually so that credentials embedded in the
+/// cluster URL never end up in logs.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
 pub struct KubeParams {
     /// Optional default namespace.
     pub namespace: Option<String>,
@@ -19,6 +25,18 @@ pub struct KubeParams {
     pub client_cert: Option<String>,
     /// Optional client key path.
     pub client_key: Option<String>,
+}
+
+impl fmt::Debug for KubeParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KubeParams")
+            .field("namespace", &self.namespace)
+            .field("cluster_url", &redact_opt_url(&self.cluster_url))
+            .field("username", &self.username)
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key)
+            .finish()
+    }
 }
 
 impl From<KubeParams> for KubeProtocolParams {

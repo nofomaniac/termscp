@@ -2,8 +2,11 @@
 //!
 //! Stores bookmark-specific Google Cloud Storage connection settings.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
+use crate::filetransfer::params::redact::redact_url;
 use crate::filetransfer::params::{DEFAULT_GCS_ENDPOINT, GoogleCloudStorageParams};
 
 fn default_gcs_endpoint() -> String {
@@ -11,7 +14,10 @@ fn default_gcs_endpoint() -> String {
 }
 
 /// Google Cloud Storage connection parameters stored in a bookmark.
-#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq, Default)]
+///
+/// `Debug` is implemented manually so that credentials embedded in the
+/// endpoint URL never end up in logs.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
 pub struct GcsParams {
     /// Bucket name to open.
     pub bucket: String,
@@ -20,6 +26,16 @@ pub struct GcsParams {
     pub endpoint: String,
     /// Optional path to a service-account JSON file.
     pub service_account_key: Option<String>,
+}
+
+impl fmt::Debug for GcsParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcsParams")
+            .field("bucket", &self.bucket)
+            .field("endpoint", &redact_url(&self.endpoint))
+            .field("service_account_key", &self.service_account_key)
+            .finish()
+    }
 }
 
 impl From<GoogleCloudStorageParams> for GcsParams {

@@ -66,8 +66,9 @@ where
             ));
         }
     };
-    // NOTE: never log `data`: it contains encrypted secrets
-    trace!("Serialized new data ({} bytes)", data.len());
+    // NOTE: never log the serialized content: it may contain (encrypted) passwords
+    // and plaintext secrets such as S3 secret access keys.
+    trace!("Serialized data ({} bytes)", data.len());
     // Write file
     match writable.write_all(data.as_bytes()) {
         Ok(_) => Ok(()),
@@ -91,12 +92,13 @@ where
             err.to_string(),
         ));
     }
-    // NOTE: never log `data`: it contains encrypted secrets
-    trace!("Read data from file ({} bytes)", data.len());
+    // NOTE: never log the raw content: it may contain secrets. The deserialized
+    // value is logged through its `Debug` impl, which masks secrets.
+    trace!("Read {} bytes from file", data.len());
     // Deserialize
     match toml::de::from_str(data.as_str()) {
         Ok(deserialized) => {
-            debug!("Read bookmarks from file {:?}", deserialized);
+            debug!("Read data from file {:?}", deserialized);
             Ok(deserialized)
         }
         Err(err) => Err(SerializerError::new_ex(

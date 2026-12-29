@@ -3,10 +3,18 @@
 //! Defines the runtime parameters used to construct Kubernetes-backed file
 //! transfer clients.
 
+use std::fmt;
+
 use remotefs_kube::Config;
 
+use super::redact::redact_opt_url;
+
 /// Protocol params used by Kubernetes connections.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually so that credentials embedded in the
+/// cluster URL never end up in logs. `client_cert` and `client_key` are file
+/// paths, not key material, so they are printed as-is.
+#[derive(Clone)]
 pub struct KubeProtocolParams {
     /// Optional namespace for the default pod context.
     pub namespace: Option<String>,
@@ -18,6 +26,18 @@ pub struct KubeProtocolParams {
     pub client_cert: Option<String>,
     /// Optional client key path.
     pub client_key: Option<String>,
+}
+
+impl fmt::Debug for KubeProtocolParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KubeProtocolParams")
+            .field("namespace", &self.namespace)
+            .field("cluster_url", &redact_opt_url(&self.cluster_url))
+            .field("username", &self.username)
+            .field("client_cert", &self.client_cert)
+            .field("client_key", &self.client_key)
+            .finish()
+    }
 }
 
 impl KubeProtocolParams {
@@ -44,5 +64,27 @@ impl KubeProtocolParams {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+
+    use super::*;
+
+    #[test]
+    fn debug_should_mask_cluster_url_credentials() {
+        let params = KubeProtocolParams {
+            namespace: Some("my-namespace".to_string()),
+            cluster_url: Some("https://admin:kube-secret@k8s.example.com:6443".to_string()),
+            username: Some("admin".to_string()),
+            client_cert: Some("/path/to/cert.pem".to_string()),
+            client_key: Some("/path/to/key.pem".to_string()),
+        };
+        let dbg = format!("{params:?}");
+        assert!(!dbg.contains("kube-secret"), "{dbg}");
+        assert!(dbg.contains("https://***@k8s.example.com:6443"), "{dbg}");
+        assert!(dbg.contains("my-namespace"), "{dbg}");
+        assert!(dbg.contains("/path/to/key.pem"), "{dbg}");
     }
 }

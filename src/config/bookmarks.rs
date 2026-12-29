@@ -8,6 +8,7 @@ mod kube;
 mod smb;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -18,6 +19,7 @@ pub use self::aws_s3::S3Params;
 pub use self::gcs::GcsParams;
 pub use self::kube::KubeParams;
 pub use self::smb::SmbParams;
+use crate::filetransfer::params::redact::{redact_opt, redact_opt_url};
 use crate::filetransfer::params::{
     AwsS3Params, GenericProtocolParams, GoogleCloudStorageParams, KubeProtocolParams,
     ProtocolParams, SmbParams as TransferSmbParams, WebDAVProtocolParams,
@@ -33,7 +35,10 @@ pub struct UserHosts {
 }
 
 /// Bookmark describes a single bookmark entry in the user hosts storage
-#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+///
+/// `Debug` is implemented manually so that the password (either encrypted or
+/// plaintext) never ends up in logs.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Bookmark {
     #[serde(
         deserialize_with = "deserialize_protocol",
@@ -64,6 +69,24 @@ pub struct Bookmark {
 }
 
 // -- impls
+
+impl fmt::Debug for Bookmark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bookmark")
+            .field("protocol", &self.protocol)
+            .field("address", &redact_opt_url(&self.address))
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redact_opt(&self.password))
+            .field("remote_path", &self.remote_path)
+            .field("local_path", &self.local_path)
+            .field("kube", &self.kube)
+            .field("s3", &self.s3)
+            .field("gcs", &self.gcs)
+            .field("smb", &self.smb)
+            .finish()
+    }
+}
 
 impl From<FileTransferParams> for Bookmark {
     fn from(params: FileTransferParams) -> Self {
@@ -690,5 +713,70 @@ mod tests {
             params.params.smb_params().unwrap().dialect,
             SmbDialect::Auto
         );
+    }
+
+    #[test]
+    fn bookmark_debug_should_mask_secrets() {
+        let bookmark = Bookmark {
+            protocol: FileTransferProtocol::AwsS3,
+            address: Some(String::from("https://user:addr-secret@dav.example.com")),
+            port: Some(2222),
+            username: Some(String::from("omar")),
+            password: Some(String::from("bookmark-password-value")),
+            remote_path: Some(PathBuf::from("/tmp")),
+            local_path: None,
+            kube: Some(KubeParams {
+                namespace: Some(String::from("my-namespace")),
+                cluster_url: Some(String::from("https://a:kube-secret@k8s.example.com")),
+                username: None,
+                client_cert: None,
+                client_key: None,
+            }),
+            s3: Some(S3Params {
+                bucket: String::from("my-bucket"),
+                region: Some(String::from("eu-west-1")),
+                endpoint: Some(String::from("http://k:endpoint-secret@minio.local")),
+                profile: None,
+                access_key: Some(String::from("AKIAEXAMPLE")),
+                secret_access_key: Some(String::from("s3-secret-value")),
+                new_path_style: None,
+            }),
+            gcs: Some(GcsParams {
+                bucket: String::from("gcs-bucket"),
+                endpoint: String::from("https://g:gcs-secret@storage.example.com"),
+                service_account_key: None,
+            }),
+            smb: None,
+        };
+        let dbg = format!("{bookmark:?}");
+        for secret in [
+            "bookmark-password-value",
+            "addr-secret",
+            "kube-secret",
+            "endpoint-secret",
+            "s3-secret-value",
+            "gcs-secret",
+        ] {
+            assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+        }
+        assert!(dbg.contains("password: Some(\"***\")"), "{dbg}");
+        assert!(dbg.contains("secret_access_key: Some(\"***\")"), "{dbg}");
+        assert!(dbg.contains("dav.example.com"), "{dbg}");
+        assert!(dbg.contains("2222"), "{dbg}");
+        assert!(dbg.contains("omar"), "{dbg}");
+        assert!(dbg.contains("my-bucket"), "{dbg}");
+        assert!(dbg.contains("k8s.example.com"), "{dbg}");
+        assert!(dbg.contains("storage.example.com"), "{dbg}");
+
+        // Also through UserHosts (logged when bookmarks are read from file)
+        let mut bookmarks = HashMap::new();
+        bookmarks.insert(String::from("test"), bookmark);
+        let hosts = UserHosts {
+            bookmarks,
+            recents: HashMap::new(),
+        };
+        let dbg = format!("{hosts:?}");
+        assert!(!dbg.contains("bookmark-password-value"), "{dbg}");
+        assert!(!dbg.contains("s3-secret-value"), "{dbg}");
     }
 }
