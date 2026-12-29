@@ -740,6 +740,33 @@ impl AuthActivity {
         }
     }
 
+    /// Mounts the warnings shown for protocols that send credentials unencrypted.
+    pub(in crate::ui::activities::auth) fn mount_insecure_protocol_warnings(
+        &mut self,
+        form_tab: FormTab,
+    ) {
+        let color = self.theme().misc_warn_dialog;
+        for (id, text) in [
+            (
+                AuthFormId::FtpInsecureWarning,
+                components::FTP_INSECURE_WARNING,
+            ),
+            (
+                AuthFormId::WebDAVInsecureWarning,
+                components::WEBDAV_INSECURE_WARNING,
+            ),
+        ] {
+            let id = Self::form_tab_id(form_tab, id);
+            if let Err(err) = self.app.remount(
+                id,
+                Box::new(components::InsecureProtocolWarning::new(text, color)),
+                vec![],
+            ) {
+                error!("Failed to remount component: {err}");
+            }
+        }
+    }
+
     pub(in crate::ui::activities::auth) fn mount_webdav_uri(
         &mut self,
         form_tab: FormTab,
