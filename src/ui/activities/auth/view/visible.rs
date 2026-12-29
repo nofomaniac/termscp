@@ -4,49 +4,49 @@ use super::*;
 
 impl AuthActivity {
     pub(in crate::ui::activities::auth) fn get_host_bridge_generic_params_view(&self) -> [Id; 4] {
-        match self.app.focus() {
-            Some(&Id::HostBridge(AuthFormId::RemoteDirectory)) => [
-                Id::HostBridge(AuthFormId::Port),
-                Id::HostBridge(AuthFormId::Username),
-                Id::HostBridge(AuthFormId::Password),
-                Id::HostBridge(AuthFormId::RemoteDirectory),
-            ],
-            Some(&Id::HostBridge(AuthFormId::LocalDirectory)) => [
-                Id::HostBridge(AuthFormId::Username),
-                Id::HostBridge(AuthFormId::Password),
-                Id::HostBridge(AuthFormId::RemoteDirectory),
-                Id::HostBridge(AuthFormId::LocalDirectory),
-            ],
-            _ => [
-                Id::HostBridge(AuthFormId::Address),
-                Id::HostBridge(AuthFormId::Port),
-                Id::HostBridge(AuthFormId::Username),
-                Id::HostBridge(AuthFormId::Password),
-            ],
-        }
+        Self::generic_params_view(
+            FormTab::HostBridge,
+            self.app.focus(),
+            self.is_ftps(FormTab::HostBridge),
+        )
     }
 
     pub(in crate::ui::activities::auth) fn get_remote_generic_params_view(&self) -> [Id; 4] {
-        match self.app.focus() {
-            Some(&Id::Remote(AuthFormId::RemoteDirectory)) => [
-                Id::Remote(AuthFormId::Port),
-                Id::Remote(AuthFormId::Username),
-                Id::Remote(AuthFormId::Password),
-                Id::Remote(AuthFormId::RemoteDirectory),
-            ],
-            Some(&Id::Remote(AuthFormId::LocalDirectory)) => [
-                Id::Remote(AuthFormId::Username),
-                Id::Remote(AuthFormId::Password),
-                Id::Remote(AuthFormId::RemoteDirectory),
-                Id::Remote(AuthFormId::LocalDirectory),
-            ],
-            _ => [
-                Id::Remote(AuthFormId::Address),
-                Id::Remote(AuthFormId::Port),
-                Id::Remote(AuthFormId::Username),
-                Id::Remote(AuthFormId::Password),
-            ],
+        Self::generic_params_view(
+            FormTab::Remote,
+            self.app.focus(),
+            self.is_ftps(FormTab::Remote),
+        )
+    }
+
+    /// Returns the four visible fields of the generic form (SCP/SFTP/FTP/FTPS), scrolled so
+    /// that the focused field is visible. FTPS has an extra "accept invalid certificates" field.
+    fn generic_params_view(form_tab: FormTab, focus: Option<&Id>, ftps: bool) -> [Id; 4] {
+        let mut fields = vec![
+            AuthFormId::Address,
+            AuthFormId::Port,
+            AuthFormId::Username,
+            AuthFormId::Password,
+        ];
+        if ftps {
+            fields.push(AuthFormId::FtpsAcceptInvalidCerts);
         }
+        fields.push(AuthFormId::RemoteDirectory);
+        fields.push(AuthFormId::LocalDirectory);
+        let fields: Vec<Id> = fields
+            .into_iter()
+            .map(|field| Self::form_tab_id(form_tab, field))
+            .collect();
+        let focused = focus
+            .and_then(|focus| fields.iter().position(|field| field == focus))
+            .unwrap_or_default();
+        let start = focused.saturating_sub(3);
+        [
+            fields[start].clone(),
+            fields[start + 1].clone(),
+            fields[start + 2].clone(),
+            fields[start + 3].clone(),
+        ]
     }
 
     pub(in crate::ui::activities::auth) fn get_host_bridge_localhost_view(&self) -> [Id; 1] {

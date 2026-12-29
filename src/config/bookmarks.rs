@@ -61,6 +61,13 @@ pub struct Bookmark {
     pub gcs: Option<GcsParams>,
     /// SMB params; optional. Extra params required for SMB protocol
     pub smb: Option<SmbParams>,
+    /// FTPS only: accept invalid TLS certificates (insecure). Missing in older bookmarks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub accept_invalid_certs: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 // -- impls
@@ -84,6 +91,8 @@ impl From<FileTransferParams> for Bookmark {
                 s3: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: protocol == FileTransferProtocol::Ftp(true)
+                    && params.accept_invalid_certs,
             },
             ProtocolParams::AwsS3(params) => Self {
                 protocol,
@@ -97,6 +106,7 @@ impl From<FileTransferParams> for Bookmark {
                 s3: Some(S3Params::from(params)),
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
             ProtocolParams::Kube(params) => Self {
                 protocol,
@@ -110,6 +120,7 @@ impl From<FileTransferParams> for Bookmark {
                 s3: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
             ProtocolParams::Smb(params) => Self {
                 smb: Some(SmbParams::from(params.clone())),
@@ -126,6 +137,7 @@ impl From<FileTransferParams> for Bookmark {
                 kube: None,
                 s3: None,
                 gcs: None,
+                accept_invalid_certs: false,
             },
             ProtocolParams::WebDAV(parms) => Self {
                 protocol,
@@ -139,6 +151,7 @@ impl From<FileTransferParams> for Bookmark {
                 s3: None,
                 gcs: None,
                 smb: None,
+                accept_invalid_certs: false,
             },
             ProtocolParams::GoogleCloudStorage(params) => Self {
                 protocol,
@@ -152,6 +165,7 @@ impl From<FileTransferParams> for Bookmark {
                 s3: None,
                 gcs: Some(GcsParams::from(params)),
                 smb: None,
+                accept_invalid_certs: false,
             },
         }
     }
@@ -181,7 +195,11 @@ impl From<Bookmark> for FileTransferParams {
                     .address(bookmark.address.unwrap_or_default())
                     .port(bookmark.port.unwrap_or(22))
                     .username(bookmark.username)
-                    .password(bookmark.password);
+                    .password(bookmark.password)
+                    .accept_invalid_certs(
+                        bookmark.protocol == FileTransferProtocol::Ftp(true)
+                            && bookmark.accept_invalid_certs,
+                    );
                 Self::new(bookmark.protocol, ProtocolParams::Generic(params))
             }
             FileTransferProtocol::Kube => {
@@ -277,6 +295,7 @@ mod tests {
             s3: None,
             gcs: None,
             smb: None,
+            accept_invalid_certs: false,
         };
         let recent: Bookmark = Bookmark {
             address: Some(String::from("192.168.1.2")),
@@ -290,6 +309,7 @@ mod tests {
             s3: None,
             gcs: None,
             smb: None,
+            accept_invalid_certs: false,
         };
         let mut bookmarks: HashMap<String, Bookmark> = HashMap::with_capacity(1);
         bookmarks.insert(String::from("test"), bookmark);
@@ -337,6 +357,7 @@ mod tests {
             port: 10222,
             username: Some(String::from("root")),
             password: Some(String::from("omar")),
+            accept_invalid_certs: false,
         });
         let params: FileTransferParams = FileTransferParams::new(FileTransferProtocol::Scp, params)
             .remote_path(Some(PathBuf::from("/home")))
@@ -356,6 +377,71 @@ mod tests {
             std::path::Path::new("/tmp")
         );
         assert!(bookmark.s3.is_none());
+    }
+
+    #[test]
+    fn should_keep_ftps_accept_invalid_certs_only_for_ftps() {
+        let generic = GenericProtocolParams::default()
+            .address("127.0.0.1")
+            .port(21)
+            .accept_invalid_certs(true);
+        let ftps = FileTransferParams::new(
+            FileTransferProtocol::Ftp(true),
+            ProtocolParams::Generic(generic.clone()),
+        );
+        let bookmark = Bookmark::from(ftps);
+        assert!(bookmark.accept_invalid_certs);
+        let restored = FileTransferParams::from(bookmark);
+        assert!(
+            restored
+                .params
+                .generic_params()
+                .unwrap()
+                .accept_invalid_certs
+        );
+
+        // ignored for other protocols
+        let ftp = FileTransferParams::new(
+            FileTransferProtocol::Ftp(false),
+            ProtocolParams::Generic(generic),
+        );
+        let mut bookmark = Bookmark::from(ftp);
+        assert!(!bookmark.accept_invalid_certs);
+        bookmark.accept_invalid_certs = true;
+        let restored = FileTransferParams::from(bookmark);
+        assert!(
+            !restored
+                .params
+                .generic_params()
+                .unwrap()
+                .accept_invalid_certs
+        );
+    }
+
+    #[test]
+    fn should_deserialize_legacy_bookmark_without_accept_invalid_certs() {
+        let bookmark: Bookmark = toml::from_str(
+            r#"
+protocol = "FTPS"
+address = "ftp.example.com"
+port = 21
+username = "omar"
+"#,
+        )
+        .unwrap();
+        assert!(!bookmark.accept_invalid_certs);
+        // the default value is not serialized
+        let serialized = toml::to_string(&bookmark).unwrap();
+        assert!(!serialized.contains("accept_invalid_certs"));
+        // an enabled option is serialized
+        let bookmark = Bookmark {
+            accept_invalid_certs: true,
+            ..bookmark
+        };
+        let serialized = toml::to_string(&bookmark).unwrap();
+        assert!(serialized.contains("accept_invalid_certs = true"));
+        let deserialized: Bookmark = toml::from_str(&serialized).unwrap();
+        assert!(deserialized.accept_invalid_certs);
     }
 
     #[test]
@@ -454,6 +540,7 @@ mod tests {
             s3: None,
             gcs: None,
             smb: None,
+            accept_invalid_certs: false,
         };
         let params = FileTransferParams::from(bookmark);
         assert_eq!(params.protocol, FileTransferProtocol::Sftp);
@@ -486,6 +573,7 @@ mod tests {
             s3: None,
             gcs: None,
             smb: None,
+            accept_invalid_certs: false,
         };
         let params = FileTransferParams::from(bookmark);
         assert_eq!(params.protocol, FileTransferProtocol::WebDAV);
@@ -525,6 +613,7 @@ mod tests {
             }),
             gcs: None,
             smb: None,
+            accept_invalid_certs: false,
         };
         let params = FileTransferParams::from(bookmark);
         assert_eq!(params.protocol, FileTransferProtocol::AwsS3);
@@ -566,6 +655,7 @@ mod tests {
             s3: None,
             gcs: None,
             smb: None,
+            accept_invalid_certs: false,
         };
         let params = FileTransferParams::from(bookmark);
         assert_eq!(params.protocol, FileTransferProtocol::Kube);
@@ -607,6 +697,7 @@ mod tests {
                 workgroup: Some("testone".to_string()),
                 dialect: Some(SmbDialect::Smb2),
             }),
+            accept_invalid_certs: false,
         };
 
         let params = FileTransferParams::from(bookmark);
@@ -648,6 +739,7 @@ mod tests {
                 workgroup: None,
                 dialect: Some(SmbDialect::Smb2),
             }),
+            accept_invalid_certs: false,
         };
 
         let params = FileTransferParams::from(bookmark);
@@ -684,6 +776,7 @@ mod tests {
                 workgroup: None,
                 dialect: None,
             }),
+            accept_invalid_certs: false,
         };
         let params = FileTransferParams::from(bookmark);
         assert_eq!(

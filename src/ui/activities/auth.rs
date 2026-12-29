@@ -76,6 +76,7 @@ pub enum Id {
 #[derive(Debug, Eq, PartialEq, Clone, Hash)]
 pub enum AuthFormId {
     Address,
+    FtpsAcceptInvalidCerts,
     GcsBucket,
     GcsEndpoint,
     GcsServiceAccountKey,
@@ -162,6 +163,8 @@ pub enum UiAuthFormMsg {
     AddressBlurDown,
     AddressBlurUp,
     ChangeFormTab,
+    FtpsAcceptInvalidCertsBlurDown,
+    FtpsAcceptInvalidCertsBlurUp,
     GcsBucketBlurDown,
     GcsBucketBlurUp,
     GcsEndpointBlurDown,
@@ -367,6 +370,17 @@ impl AuthActivity {
             HostBridgeProtocol::Remote(protocol) => {
                 Self::file_transfer_protocol_input_mask(protocol)
             }
+        }
+    }
+
+    /// Whether the form tab is set to FTPS (which shows the "accept invalid certificates" option)
+    fn is_ftps(&self, form_tab: FormTab) -> bool {
+        match form_tab {
+            FormTab::HostBridge => {
+                self.host_bridge_protocol
+                    == HostBridgeProtocol::Remote(FileTransferProtocol::Ftp(true))
+            }
+            FormTab::Remote => self.remote_protocol == FileTransferProtocol::Ftp(true),
         }
     }
 

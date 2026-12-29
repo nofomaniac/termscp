@@ -23,6 +23,8 @@ use crate::ui::activities::auth::{
     UiAuthFormMsg,
 };
 
+#[path = "form/ftps.rs"]
+mod ftps;
 #[path = "form/gcs.rs"]
 mod gcs;
 #[path = "form/generic.rs"]
@@ -40,6 +42,7 @@ mod smb;
 #[path = "form/webdav.rs"]
 mod webdav;
 
+pub use ftps::RadioFtpsAcceptInvalidCerts;
 pub use gcs::{InputGcsBucket, InputGcsEndpoint, InputGcsServiceAccountKey};
 pub use generic::{InputAddress, InputPassword, InputPort, InputUsername};
 pub use kube::{

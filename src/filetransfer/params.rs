@@ -121,6 +121,8 @@ pub struct GenericProtocolParams {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    /// FTPS only: accept invalid TLS certificates and host names (insecure)
+    pub accept_invalid_certs: bool,
 }
 
 impl FileTransferParams {
@@ -245,6 +247,7 @@ impl Default for GenericProtocolParams {
             port: 22,
             username: None,
             password: None,
+            accept_invalid_certs: false,
         }
     }
 }
@@ -271,6 +274,12 @@ impl GenericProtocolParams {
     /// Set password for params
     pub fn password<S: AsRef<str>>(mut self, password: Option<S>) -> Self {
         self.password = password.map(|x| x.as_ref().to_string());
+        self
+    }
+
+    /// Set whether FTPS accepts invalid TLS certificates (insecure)
+    pub fn accept_invalid_certs(mut self, accept_invalid_certs: bool) -> Self {
+        self.accept_invalid_certs = accept_invalid_certs;
         self
     }
 
@@ -331,6 +340,8 @@ mod test {
         assert_eq!(params.port, 22);
         assert!(params.username.is_none());
         assert!(params.password.is_none());
+        assert!(!params.accept_invalid_certs);
+        assert!(params.accept_invalid_certs(true).accept_invalid_certs);
     }
 
     #[test]

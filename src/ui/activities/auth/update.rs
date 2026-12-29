@@ -300,9 +300,18 @@ impl AuthActivity {
                 self.resolve_ssh_host_params_if_needed(FormTab::HostBridge, false);
                 self.activate_component(Id::BookmarksList);
             }
+            UiAuthFormMsg::FtpsAcceptInvalidCertsBlurDown => {
+                self.activate_component(Id::HostBridge(AuthFormId::RemoteDirectory));
+            }
+            UiAuthFormMsg::FtpsAcceptInvalidCertsBlurUp => {
+                self.activate_component(Id::HostBridge(AuthFormId::Password));
+            }
             UiAuthFormMsg::PasswordBlurDown => {
                 let id = match self.host_bridge_input_mask() {
                     InputMask::Localhost => unreachable!(),
+                    InputMask::Generic if self.is_ftps(FormTab::HostBridge) => {
+                        Id::HostBridge(AuthFormId::FtpsAcceptInvalidCerts)
+                    }
                     InputMask::Generic => Id::HostBridge(AuthFormId::RemoteDirectory),
                     #[cfg(posix)]
                     InputMask::Smb => Id::HostBridge(AuthFormId::SmbWorkgroup),
@@ -356,6 +365,9 @@ impl AuthActivity {
             UiAuthFormMsg::RemoteDirectoryBlurUp => {
                 let id = match self.host_bridge_input_mask() {
                     InputMask::Localhost => unreachable!(),
+                    InputMask::Generic if self.is_ftps(FormTab::HostBridge) => {
+                        Id::HostBridge(AuthFormId::FtpsAcceptInvalidCerts)
+                    }
                     InputMask::Generic => Id::HostBridge(AuthFormId::Password),
                     #[cfg(posix)]
                     InputMask::Smb => Id::HostBridge(AuthFormId::SmbDialect),
@@ -551,9 +563,18 @@ impl AuthActivity {
                 self.resolve_ssh_host_params_if_needed(FormTab::Remote, false);
                 self.activate_component(Id::BookmarksList);
             }
+            UiAuthFormMsg::FtpsAcceptInvalidCertsBlurDown => {
+                self.activate_component(Id::Remote(AuthFormId::RemoteDirectory));
+            }
+            UiAuthFormMsg::FtpsAcceptInvalidCertsBlurUp => {
+                self.activate_component(Id::Remote(AuthFormId::Password));
+            }
             UiAuthFormMsg::PasswordBlurDown => {
                 let id = match self.remote_input_mask() {
                     InputMask::Localhost => unreachable!(),
+                    InputMask::Generic if self.is_ftps(FormTab::Remote) => {
+                        Id::Remote(AuthFormId::FtpsAcceptInvalidCerts)
+                    }
                     InputMask::Generic => Id::Remote(AuthFormId::RemoteDirectory),
                     #[cfg(posix)]
                     InputMask::Smb => Id::Remote(AuthFormId::SmbWorkgroup),
@@ -607,6 +628,9 @@ impl AuthActivity {
             UiAuthFormMsg::RemoteDirectoryBlurUp => {
                 let id = match self.remote_input_mask() {
                     InputMask::Localhost => unreachable!(),
+                    InputMask::Generic if self.is_ftps(FormTab::Remote) => {
+                        Id::Remote(AuthFormId::FtpsAcceptInvalidCerts)
+                    }
                     InputMask::Generic => Id::Remote(AuthFormId::Password),
                     #[cfg(posix)]
                     InputMask::Smb => Id::Remote(AuthFormId::SmbDialect),

@@ -19,7 +19,8 @@ pub use form::{
     InputKubeNamespace, InputKubeUsername, InputLocalDirectory, InputPassword, InputPort,
     InputRemoteDirectory, InputS3AccessKey, InputS3Bucket, InputS3Endpoint, InputS3Profile,
     InputS3Region, InputS3SecretAccessKey, InputS3SecurityToken, InputS3SessionToken,
-    InputSmbShare, InputUsername, InputWebDAVUri, RadioS3NewPathStyle, RemoteProtocolRadio,
+    InputSmbShare, InputUsername, InputWebDAVUri, RadioFtpsAcceptInvalidCerts, RadioS3NewPathStyle,
+    RemoteProtocolRadio,
 };
 #[cfg(posix)]
 pub use form::{InputSmbWorkgroup, RadioSmbDialect, SmbDialectWarning};
