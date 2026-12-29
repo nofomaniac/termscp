@@ -497,12 +497,9 @@ impl AuthActivity {
         match input_mask {
             // One extra line for the SMB1 warning above the dialect radio.
             InputMask::Smb if cfg!(posix) => 13,
-            InputMask::AwsS3
-            | InputMask::Gcs
-            | InputMask::Generic
-            | InputMask::Kube
-            | InputMask::Smb
-            | InputMask::WebDAV => 12,
+            // One extra line for the unencrypted FTP / `http://` WebDAV warning.
+            InputMask::Generic | InputMask::WebDAV => 13,
+            InputMask::AwsS3 | InputMask::Gcs | InputMask::Kube | InputMask::Smb => 12,
             InputMask::Localhost => 3,
         }
     }

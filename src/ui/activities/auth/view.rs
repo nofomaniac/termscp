@@ -81,6 +81,7 @@ impl AuthActivity {
         #[cfg(posix)]
         self.mount_smb_dialect_warning(FormTab::HostBridge);
         self.mount_webdav_uri(FormTab::HostBridge, "");
+        self.mount_insecure_protocol_warnings(FormTab::HostBridge);
 
         let remote_default_protocol = self.context().config().get_default_protocol();
         self.set_remote_protocol(remote_default_protocol);
@@ -119,6 +120,7 @@ impl AuthActivity {
         #[cfg(posix)]
         self.mount_smb_dialect_warning(FormTab::Remote);
         self.mount_webdav_uri(FormTab::Remote, "");
+        self.mount_insecure_protocol_warnings(FormTab::Remote);
 
         if let Some(version) = self
             .context()
@@ -359,10 +361,10 @@ impl AuthActivity {
         (rows, warning)
     }
 
-    /// Returns the visible row index of the SMB dialect radio when the form
+    /// Returns the visible row index of the SMB dialect radio and the warning id when the form
     /// shows SMB and SMB1 is selected; `None` otherwise.
     #[cfg(posix)]
-    fn smb_dialect_warning_row(&self, form_tab: FormTab, view_ids: &[Id; 4]) -> Option<usize> {
+    fn smb_dialect_warning(&self, form_tab: FormTab, view_ids: &[Id; 4]) -> Option<(usize, Id)> {
         let input_mask = match form_tab {
             FormTab::HostBridge => self.host_bridge_input_mask(),
             FormTab::Remote => self.remote_input_mask(),
@@ -372,12 +374,34 @@ impl AuthActivity {
             return None;
         }
         let dialect_id = Self::form_tab_id(form_tab, AuthFormId::SmbDialect);
-        view_ids.iter().position(|id| *id == dialect_id)
+        let row = view_ids.iter().position(|id| *id == dialect_id)?;
+        Some((
+            row,
+            Self::form_tab_id(form_tab, AuthFormId::SmbDialectWarning),
+        ))
     }
 
     #[cfg(win)]
-    fn smb_dialect_warning_row(&self, _form_tab: FormTab, _view_ids: &[Id; 4]) -> Option<usize> {
+    fn smb_dialect_warning(&self, _form_tab: FormTab, _view_ids: &[Id; 4]) -> Option<(usize, Id)> {
         None
+    }
+
+    /// Returns the warning shown above the first form row when the protocol selected in
+    /// `form_tab` sends credentials unencrypted (FTP without TLS, WebDAV over `http://`).
+    fn insecure_protocol_warning(&self, form_tab: FormTab) -> Option<(usize, Id)> {
+        let protocol = match form_tab {
+            FormTab::HostBridge => match self.host_bridge_protocol {
+                HostBridgeProtocol::Localhost => return None,
+                HostBridgeProtocol::Remote(protocol) => protocol,
+            },
+            FormTab::Remote => self.remote_protocol,
+        };
+        let webdav_uri = match protocol {
+            FileTransferProtocol::WebDAV => self.get_webdav_uri(form_tab),
+            _ => String::new(),
+        };
+        insecure_protocol_warning_id(protocol, &webdav_uri)
+            .map(|id| (0, Self::form_tab_id(form_tab, id)))
     }
 
     fn render_form_rows(
@@ -387,18 +411,37 @@ impl AuthActivity {
         form_tab: FormTab,
         view_ids: [Id; 4],
     ) {
-        let warning_row = self.smb_dialect_warning_row(form_tab, &view_ids);
-        let (rows, warning) = Self::split_input_mask(area, warning_row);
-        #[cfg(posix)]
-        if let Some(rect) = warning {
-            let id = Self::form_tab_id(form_tab, AuthFormId::SmbDialectWarning);
+        let warning = self
+            .smb_dialect_warning(form_tab, &view_ids)
+            .or_else(|| self.insecure_protocol_warning(form_tab));
+        let (rows, warning_rect) =
+            Self::split_input_mask(area, warning.as_ref().map(|(row, _)| *row));
+        if let (Some((_, id)), Some(rect)) = (warning, warning_rect) {
             self.app.view(&id, f, rect);
         }
-        #[cfg(win)]
-        let _ = warning;
         for (id, rect) in view_ids.iter().zip(rows) {
             self.app.view(id, f, rect);
         }
+    }
+}
+
+/// Returns the id of the warning to show for a protocol that sends credentials and data
+/// unencrypted: FTP without TLS, or WebDAV with an `http://` URL.
+fn insecure_protocol_warning_id(
+    protocol: FileTransferProtocol,
+    webdav_uri: &str,
+) -> Option<AuthFormId> {
+    match protocol {
+        FileTransferProtocol::Ftp(false) => Some(AuthFormId::FtpInsecureWarning),
+        FileTransferProtocol::WebDAV
+            if webdav_uri
+                .trim_start()
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://")) =>
+        {
+            Some(AuthFormId::WebDAVInsecureWarning)
+        }
+        _ => None,
     }
 }
 
@@ -454,7 +497,61 @@ mod test {
     use pretty_assertions::assert_eq;
     use tuirealm::ratatui::layout::Rect;
 
-    use super::{AuthActivity, error_popup_height, normalize_error_text};
+    use super::{
+        AuthActivity, AuthFormId, FileTransferProtocol, error_popup_height,
+        insecure_protocol_warning_id, normalize_error_text,
+    };
+
+    #[test]
+    fn should_warn_about_ftp_without_tls() {
+        assert_eq!(
+            insecure_protocol_warning_id(FileTransferProtocol::Ftp(false), ""),
+            Some(AuthFormId::FtpInsecureWarning)
+        );
+        assert_eq!(
+            insecure_protocol_warning_id(FileTransferProtocol::Ftp(true), ""),
+            None
+        );
+    }
+
+    #[test]
+    fn should_warn_about_webdav_over_http() {
+        for uri in [
+            "http://localhost:8080",
+            "HTTP://example.com/dav",
+            "  http://example.com",
+        ] {
+            assert_eq!(
+                insecure_protocol_warning_id(FileTransferProtocol::WebDAV, uri),
+                Some(AuthFormId::WebDAVInsecureWarning),
+                "{uri}"
+            );
+        }
+        for uri in ["https://example.com", "HTTPS://example.com", "", "http"] {
+            assert_eq!(
+                insecure_protocol_warning_id(FileTransferProtocol::WebDAV, uri),
+                None,
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_not_warn_about_encrypted_protocols() {
+        for protocol in [
+            FileTransferProtocol::Sftp,
+            FileTransferProtocol::Scp,
+            FileTransferProtocol::AwsS3,
+            FileTransferProtocol::GoogleCloudStorage,
+            FileTransferProtocol::Kube,
+        ] {
+            assert_eq!(
+                insecure_protocol_warning_id(protocol, "http://x"),
+                None,
+                "{protocol:?}"
+            );
+        }
+    }
 
     #[test]
     fn should_split_input_mask_without_warning() {

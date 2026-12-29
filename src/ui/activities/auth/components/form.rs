@@ -37,6 +37,8 @@ mod protocol;
 mod s3;
 #[path = "form/smb.rs"]
 mod smb;
+#[path = "form/warning.rs"]
+mod warning;
 #[path = "form/webdav.rs"]
 mod webdav;
 
@@ -55,6 +57,7 @@ pub use s3::{
 pub use smb::InputSmbShare;
 #[cfg(posix)]
 pub use smb::{InputSmbWorkgroup, RadioSmbDialect, SmbDialectWarning};
+pub use warning::{FTP_INSECURE_WARNING, InsecureProtocolWarning, WEBDAV_INSECURE_WARNING};
 pub use webdav::InputWebDAVUri;
 
 fn handle_input_ev(

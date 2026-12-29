@@ -98,6 +98,8 @@ pub enum AuthFormId {
     S3SecretAccessKey,
     S3SecurityToken,
     S3SessionToken,
+    FtpInsecureWarning,
+    WebDAVInsecureWarning,
     SmbShare,
     #[cfg(posix)]
     SmbWorkgroup,

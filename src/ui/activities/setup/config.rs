@@ -5,11 +5,10 @@
 
 // Locals
 // Ext
-use std::env;
-
 use tuirealm::terminal::TerminalAdapter;
 
 use super::SetupActivity;
+use crate::utils::editor;
 
 impl SetupActivity {
     /// Save configuration
@@ -60,10 +59,7 @@ impl SetupActivity {
         match self.context.as_mut() {
             None => Ok(()),
             Some(ctx) => {
-                // Set editor if config client exists
-                unsafe {
-                    env::set_var("EDITOR", ctx.config().get_text_editor());
-                }
+                let editor = ctx.config().get_text_editor();
                 // Prepare terminal
                 if let Err(err) = ctx.terminal().disable_raw_mode() {
                     error!("Failed to disable raw mode: {}", err);
@@ -82,7 +78,7 @@ impl SetupActivity {
                         // Get key path
                         match ctx.config().get_ssh_key(key) {
                             None => Ok(()),
-                            Some((_, _, key_path)) => match edit::edit_file(key_path.as_path()) {
+                            Some((_, _, key_path)) => match editor::edit_file(&editor, &key_path) {
                                 Ok(_) => Ok(()),
                                 Err(err) => Err(format!("Could not edit ssh key: {err}")),
                             },

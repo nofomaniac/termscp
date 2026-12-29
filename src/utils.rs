@@ -4,6 +4,7 @@
 
 // modules
 pub mod crypto;
+pub mod editor;
 pub mod file;
 pub mod fmt;
 pub mod fs_secure;

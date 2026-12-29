@@ -16,10 +16,14 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "all"
 # These are temporary transitive-dependency acceptances owned by the termscp
-# maintainers. Review or remove every exception by 2026-12-31.
+# maintainers. Review or remove every exception by 2027-06-30.
 ignore = [
-  # chrono is only pulled in by russh-util, for WebAssembly targets that termscp does not ship.
-  { id = "RUSTSEC-2026-0543", reason = "owner: termscp maintainers; review by 2026-12-31; remove once russh-util drops chrono" },
+  # chrono is only pulled in by russh-util 0.52 (via russh 0.65 / remotefs-ssh 1.2),
+  # as a `cfg(target_arch = "wasm32")` dependency: it is never compiled for the
+  # targets termscp ships (`cargo tree -i chrono --target x86_64-unknown-linux-gnu`
+  # prints nothing). Review extended on 2026-12-29: russh-util is pinned by
+  # remotefs-ssh, so dropping it requires a remotefs-ssh release on newer russh.
+  { id = "RUSTSEC-2026-0543", reason = "owner: termscp maintainers; review by 2027-06-30; wasm32-only dep of russh-util, remove once remotefs-ssh moves to a russh-util without chrono" },
 ]
 
 [licenses]

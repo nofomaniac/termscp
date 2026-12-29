@@ -494,9 +494,6 @@ impl Activity for FileTransferActivity {
             self.reload_host_bridge_dir();
         }
         debug!("Read working directory");
-        // Configure text editor
-        self.setup_text_editor();
-        debug!("Setup text editor");
         // init view
         self.init();
         debug!("Initialized view");
